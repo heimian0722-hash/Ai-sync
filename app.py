@@ -1,0 +1,765 @@
+"""Ai Sync GUI: cross-platform Antigravity + T3 Code + AI environment sync."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import queue
+import socket
+import subprocess
+import sys
+import threading
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox, scrolledtext, ttk
+
+import sync_core as core
+
+if os.name == "nt":
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+
+
+def open_in_file_manager(path: Path | str) -> None:
+    p = str(path)
+    if os.name == "nt":
+        os.startfile(p)
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", p])
+    else:
+        subprocess.Popen(["xdg-open", p])
+
+
+class AiSyncApp:
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.root.title("Ai Sync")
+        self.root.geometry("900x730")
+        self.root.minsize(820, 620)
+
+        self.cfg = core.load_config()
+        self.log_queue: queue.Queue[str] = queue.Queue()
+        self.server: core.SyncShareServer | None = None
+
+        self.var_agy_dir = tk.StringVar()
+        self.var_t3_dir = tk.StringVar()
+        self.var_machine = tk.StringVar(value=self.cfg.get("machine") or socket.gethostname())
+        self.var_local_stats = tk.StringVar(value="正在检测本机 Antigravity 与 T3 Code 目录...")
+        self.var_ip_hint = tk.StringVar(value="")
+
+        self.var_port = tk.StringVar(value=str(self.cfg.get("port") or core.DEFAULT_PORT))
+        self.var_token = tk.StringVar(value=self.cfg.get("token") or "")
+        self.var_peer_ip = tk.StringVar(value=self.cfg.get("peer_ip") or "")
+        self.var_peer_summary = tk.StringVar(value="尚未连接对方设备")
+        self.var_srv_status = tk.StringVar(value="共享服务：未启动")
+
+        self.var_force = tk.BooleanVar(value=False)
+        self.var_mirror = tk.BooleanVar(value=False)
+        self.var_core_agy = tk.BooleanVar(value=bool(self.cfg.get("core_agy", True)))
+        self.var_ext_t3 = tk.BooleanVar(value=bool(self.cfg.get("ext_t3", True)))
+        self.var_ext_rules = tk.BooleanVar(value=bool(self.cfg.get("ext_rules", False)))
+        self.var_ext_skills = tk.BooleanVar(value=bool(self.cfg.get("ext_skills", False)))
+        self.var_ext_agents_skills = tk.BooleanVar(value=bool(self.cfg.get("ext_agents_skills", False)))
+        self.var_ext_mcp = tk.BooleanVar(value=bool(self.cfg.get("ext_mcp", False)))
+        self.var_ext_plugins = tk.BooleanVar(value=bool(self.cfg.get("ext_plugins", False)))
+        self.var_ext_env = tk.BooleanVar(value=bool(self.cfg.get("ext_env", False)))
+        self.var_ext_ssh = tk.BooleanVar(value=bool(self.cfg.get("ext_ssh", False)))
+        self.var_orphan_summary = tk.StringVar(value="点击「扫描残留」检查已删除但未清理的记录与文件")
+
+        self._build_ui()
+        self._auto_detect_local()
+        self._poll_logs()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _build_ui(self) -> None:
+        pad = {"padx": 10, "pady": 5}
+        style = ttk.Style()
+        try:
+            style.theme_use("vista" if os.name == "nt" else "aqua" if sys.platform == "darwin" else "clam")
+        except Exception:
+            pass
+
+        # --- 1. Local directories & cleanup ---
+        lf_local = ttk.LabelFrame(self.root, text="本机 AI 数据目录与清理", padding=10)
+        lf_local.pack(fill="x", **pad)
+
+        row1 = ttk.Frame(lf_local)
+        row1.pack(fill="x")
+        ttk.Label(row1, text="Antigravity：", width=11).pack(side="left")
+        self.cb_dir = ttk.Combobox(row1, textvariable=self.var_agy_dir)
+        self.cb_dir.pack(side="left", fill="x", expand=True, padx=6)
+        self.cb_dir.bind("<<ComboboxSelected>>", lambda _e: self._refresh_local_stats())
+        ttk.Button(row1, text="自动搜索", command=self._auto_detect_local).pack(side="left", padx=2)
+        ttk.Button(row1, text="浏览...", command=self._browse_dir).pack(side="left", padx=2)
+        ttk.Button(row1, text="打开目录", command=self._open_agy_dir).pack(side="left", padx=2)
+
+        row_t3 = ttk.Frame(lf_local)
+        row_t3.pack(fill="x", pady=(5, 0))
+        ttk.Label(row_t3, text="T3 Code：", width=11).pack(side="left")
+        self.cb_t3_dir = ttk.Combobox(row_t3, textvariable=self.var_t3_dir)
+        self.cb_t3_dir.pack(side="left", fill="x", expand=True, padx=6)
+        self.cb_t3_dir.bind("<<ComboboxSelected>>", lambda _e: self._refresh_local_stats())
+        ttk.Button(row_t3, text="自动搜索", command=self._auto_detect_local).pack(side="left", padx=2)
+        ttk.Button(row_t3, text="浏览...", command=self._browse_t3_dir).pack(side="left", padx=2)
+        ttk.Button(row_t3, text="打开目录", command=self._open_t3_dir).pack(side="left", padx=2)
+
+        row2 = ttk.Frame(lf_local)
+        row2.pack(fill="x", pady=(6, 0))
+        ttk.Label(row2, text="本机设备名：").pack(side="left")
+        ttk.Entry(row2, textvariable=self.var_machine, width=20).pack(side="left", padx=(4, 14))
+        ttk.Label(row2, textvariable=self.var_ip_hint, foreground="#0b5394").pack(side="left", fill="x", expand=True)
+        ttk.Button(row2, text="复制 IP", command=self._copy_local_ip).pack(side="right", padx=(4, 0))
+        ttk.Button(row2, text="备份目录", command=self._open_backups).pack(side="right")
+
+        ttk.Label(lf_local, textvariable=self.var_local_stats, foreground="#333333").pack(anchor="w", pady=(6, 0))
+
+        row3 = ttk.Frame(lf_local)
+        row3.pack(fill="x", pady=(6, 0))
+        ttk.Button(row3, text="扫描残留", command=self._scan_orphans).pack(side="left", padx=(0, 6))
+        ttk.Button(row3, text="清理已删除会话", command=self._cleanup_local).pack(side="left", padx=(0, 12))
+        ttk.Label(row3, textvariable=self.var_orphan_summary, foreground="#555555").pack(side="left", fill="x", expand=True)
+
+        # --- 2. LAN / Tailscale direct sync ---
+        f_lan = ttk.LabelFrame(self.root, text="局域网 / Tailscale 直连同步", padding=10)
+        f_lan.pack(fill="x", **pad)
+
+        r_s1 = ttk.Frame(f_lan)
+        r_s1.pack(fill="x", pady=(0, 8))
+        ttk.Label(r_s1, text="发送端 端口：").pack(side="left")
+        ttk.Entry(r_s1, textvariable=self.var_port, width=8).pack(side="left", padx=(2, 10))
+        ttk.Label(r_s1, text="口令(可选)：").pack(side="left")
+        ttk.Entry(r_s1, textvariable=self.var_token, width=16, show="*").pack(side="left", padx=(2, 12))
+        self.btn_srv = ttk.Button(r_s1, text="启动本机共享服务", command=self._toggle_server)
+        self.btn_srv.pack(side="left")
+        ttk.Label(r_s1, textvariable=self.var_srv_status, foreground="#274e13").pack(side="right")
+
+        ttk.Separator(f_lan, orient="horizontal").pack(fill="x", pady=(2, 8))
+
+        r_c1 = ttk.Frame(f_lan)
+        r_c1.pack(fill="x")
+        ttk.Label(r_c1, text="接收端 对方IP：").pack(side="left")
+        ttk.Entry(r_c1, textvariable=self.var_peer_ip, width=26).pack(side="left", padx=(4, 8))
+        ttk.Button(r_c1, text="连接并预览", command=self._preview_peer).pack(side="left", padx=2)
+        ttk.Button(r_c1, text="下载并同步到本机", command=self._pull_peer).pack(side="left", padx=6)
+        ttk.Label(f_lan, textvariable=self.var_peer_summary, foreground="#444444", wraplength=820, justify="left").pack(
+            anchor="w", pady=(6, 0)
+        )
+
+        # --- 3. Offline bundle + extras + policy ---
+        f_pkg = ttk.LabelFrame(self.root, text="离线数据包（导出 / 导入 .zip）与同步项 / 策略", padding=10)
+        f_pkg.pack(fill="x", **pad)
+        r_p = ttk.Frame(f_pkg)
+        r_p.pack(fill="x")
+        ttk.Button(r_p, text="导出数据包", command=self._export_zip_bundle).pack(side="left", padx=(0, 8))
+        ttk.Button(r_p, text="导入数据包", command=self._import_zip_bundle).pack(side="left", padx=(0, 14))
+        ttk.Checkbutton(
+            r_p,
+            text="完全镜像覆盖本地（先自动备份）",
+            variable=self.var_mirror,
+        ).pack(side="left", padx=(0, 12))
+        ttk.Checkbutton(
+            r_p,
+            text="忽略运行中检查",
+            variable=self.var_force,
+        ).pack(side="left")
+
+        r_ext = ttk.Frame(f_pkg)
+        r_ext.pack(fill="x", pady=(6, 0))
+        ttk.Label(r_ext, text="核心与规则：").pack(side="left")
+        ttk.Checkbutton(r_ext, text="Antigravity 会话", variable=self.var_core_agy).pack(side="left", padx=(2, 8))
+        ttk.Checkbutton(r_ext, text="T3 Code 数据 (.t3)", variable=self.var_ext_t3).pack(side="left", padx=(2, 8))
+        ttk.Checkbutton(r_ext, text="全局规则 (GEMINI.md)", variable=self.var_ext_rules).pack(side="left", padx=(2, 8))
+        ttk.Checkbutton(r_ext, text="MCP 配置", variable=self.var_ext_mcp).pack(side="left", padx=(2, 8))
+        ttk.Button(r_ext, text="全选", command=self._toggle_all_extras).pack(side="right")
+
+        r_ext2 = ttk.Frame(f_pkg)
+        r_ext2.pack(fill="x", pady=(4, 0))
+        ttk.Label(r_ext2, text="换机部署项：").pack(side="left")
+        ttk.Checkbutton(r_ext2, text="Skills (.gemini)", variable=self.var_ext_skills).pack(side="left", padx=(2, 6))
+        ttk.Checkbutton(r_ext2, text="共用 Skills (.agents)", variable=self.var_ext_agents_skills).pack(side="left", padx=(2, 6))
+        ttk.Checkbutton(r_ext2, text="插件目录+清单", variable=self.var_ext_plugins).pack(side="left", padx=(2, 6))
+        ttk.Checkbutton(r_ext2, text="环境 (scripts/codex/git/hooks)", variable=self.var_ext_env).pack(side="left", padx=(2, 6))
+        ttk.Checkbutton(r_ext2, text="SSH 密钥 (~/.ssh)", variable=self.var_ext_ssh).pack(side="left", padx=(2, 6))
+
+        # --- 4. Log ---
+        lf_log = ttk.LabelFrame(self.root, text="运行日志（导入后如需手动命令将在此及弹窗中提供复制）", padding=6)
+        lf_log.pack(fill="both", expand=True, padx=10, pady=(2, 10))
+        self.txt_log = scrolledtext.ScrolledText(lf_log, height=11, font=("Consolas", 9), state="disabled")
+        self.txt_log.pack(fill="both", expand=True)
+
+    # --- Helpers ---
+    def log(self, msg: str) -> None:
+        self.log_queue.put(msg)
+
+    def _poll_logs(self) -> None:
+        try:
+            while True:
+                line = self.log_queue.get_nowait()
+                self.txt_log.configure(state="normal")
+                self.txt_log.insert("end", line + "\n")
+                self.txt_log.see("end")
+                self.txt_log.configure(state="disabled")
+        except queue.Empty:
+            pass
+        self.root.after(120, self._poll_logs)
+
+    def _get_extras(self) -> dict[str, bool]:
+        return {
+            "core_agy": self.var_core_agy.get(),
+            "t3": self.var_ext_t3.get(),
+            "rules": self.var_ext_rules.get(),
+            "skills": self.var_ext_skills.get(),
+            "agents_skills": self.var_ext_agents_skills.get(),
+            "mcp": self.var_ext_mcp.get(),
+            "plugins": self.var_ext_plugins.get(),
+            "env": self.var_ext_env.get(),
+            "ssh": self.var_ext_ssh.get(),
+        }
+
+    def _toggle_all_extras(self) -> None:
+        all_on = all(self._get_extras().values())
+        val = not all_on
+        self.var_core_agy.set(val)
+        self.var_ext_t3.set(val)
+        self.var_ext_rules.set(val)
+        self.var_ext_skills.set(val)
+        self.var_ext_agents_skills.set(val)
+        self.var_ext_mcp.set(val)
+        self.var_ext_plugins.set(val)
+        self.var_ext_env.set(val)
+        self.var_ext_ssh.set(val)
+
+    def _persist_cfg(self) -> None:
+        core.save_config(
+            {
+                "machine": self.var_machine.get().strip(),
+                "port": self._get_port(),
+                "token": self.var_token.get(),
+                "peer_ip": self.var_peer_ip.get().strip(),
+                "agy_dir": self.var_agy_dir.get().strip(),
+                "t3_dir": self.var_t3_dir.get().strip(),
+                "core_agy": self.var_core_agy.get(),
+                "ext_t3": self.var_ext_t3.get(),
+                "ext_rules": self.var_ext_rules.get(),
+                "ext_skills": self.var_ext_skills.get(),
+                "ext_agents_skills": self.var_ext_agents_skills.get(),
+                "ext_mcp": self.var_ext_mcp.get(),
+                "ext_plugins": self.var_ext_plugins.get(),
+                "ext_env": self.var_ext_env.get(),
+                "ext_ssh": self.var_ext_ssh.get(),
+            }
+        )
+
+    def _get_port(self) -> int:
+        try:
+            p = int(self.var_port.get().strip())
+            if 1 <= p <= 65535:
+                return p
+        except ValueError:
+            pass
+        return core.DEFAULT_PORT
+
+    def _get_agy_dir(self, allow_missing: bool = False) -> Path:
+        raw = self.var_agy_dir.get().strip()
+        p = Path(raw).expanduser() if raw else core.default_antigravity_dir()
+        if not allow_missing and not p.exists():
+            raise ValueError(f"目录不存在：{p}")
+        return p
+
+    def _get_t3_dir(self) -> Path:
+        raw = self.var_t3_dir.get().strip()
+        return Path(raw).expanduser() if raw else core.default_t3_dir()
+
+    def _auto_detect_local(self) -> None:
+        dirs = core.detect_antigravity_dirs()
+        str_dirs = [str(d) for d in dirs] or [str(core.default_antigravity_dir())]
+        self.cb_dir["values"] = str_dirs
+        saved = self.cfg.get("agy_dir")
+        if saved and saved in str_dirs:
+            self.var_agy_dir.set(saved)
+        else:
+            self.var_agy_dir.set(str_dirs[0])
+
+        t3_dirs = core.detect_t3_dirs()
+        str_t3_dirs = [str(d) for d in t3_dirs] or [str(core.default_t3_dir())]
+        self.cb_t3_dir["values"] = str_t3_dirs
+        saved_t3 = self.cfg.get("t3_dir")
+        if saved_t3 and saved_t3 in str_t3_dirs:
+            self.var_t3_dir.set(saved_t3)
+        else:
+            self.var_t3_dir.set(str_t3_dirs[0])
+
+        self._refresh_local_stats()
+
+        ips = core.get_local_ips()
+        parts = []
+        if ips["tailscale"]:
+            parts.append("Tailscale: " + ", ".join(ips["tailscale"]))
+        if ips["lan"]:
+            parts.append("LAN: " + ", ".join(ips["lan"][:2]))
+        self.var_ip_hint.set(" | ".join(parts) if parts else "未检测到 Tailscale/LAN IP")
+        self.log(f"自动探测：{len(dirs)} 个 Antigravity 目录，{len(t3_dirs)} 个 T3 目录；{self.var_ip_hint.get()}")
+
+    def _browse_dir(self) -> None:
+        chosen = filedialog.askdirectory(title="选择 Antigravity 数据目录")
+        if chosen:
+            self.var_agy_dir.set(chosen)
+            self._refresh_local_stats()
+
+    def _browse_t3_dir(self) -> None:
+        chosen = filedialog.askdirectory(title="选择 T3 Code 数据目录（如 ~/.t3）")
+        if chosen:
+            self.var_t3_dir.set(chosen)
+            self._refresh_local_stats()
+
+    def _refresh_local_stats(self) -> None:
+        parts = []
+        p = self.var_agy_dir.get().strip()
+        if p:
+            info = core.inspect_agy_dir(Path(p).expanduser())
+            if info["exists"]:
+                parts.append(f"AGY: {info['conversations']} 会话 / {info['annotations']} 注解 / {info['size_mb']} MB")
+            else:
+                parts.append(f"AGY: 未初始化（将恢复到 {p}）")
+        t3p = self.var_t3_dir.get().strip()
+        if t3p:
+            t3_info = core.inspect_t3_dir(Path(t3p).expanduser())
+            if t3_info["exists"]:
+                parts.append(
+                    f"T3: {t3_info['projects']} 项目 / {t3_info['threads']} 线程 / {t3_info['messages']} 消息 / {t3_info['size_mb']} MB"
+                )
+            else:
+                parts.append(f"T3: 未初始化（将恢复到 {t3p}）")
+        self.var_local_stats.set("  |  ".join(parts) if parts else "未找到数据目录")
+
+    def _copy_local_ip(self) -> None:
+        ips = core.get_local_ips()
+        val = (ips["tailscale"] or ips["lan"] or [""])[0]
+        if not val:
+            messagebox.showinfo("提示", "未检测到可用的 Tailscale 或局域网 IP。")
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(val)
+        self.log(f"已复制本机 IP：{val}")
+
+    def _open_agy_dir(self) -> None:
+        p = self.var_agy_dir.get().strip()
+        if p and Path(p).expanduser().exists():
+            open_in_file_manager(Path(p).expanduser())
+
+    def _open_t3_dir(self) -> None:
+        p = self.var_t3_dir.get().strip()
+        if p and Path(p).expanduser().exists():
+            open_in_file_manager(Path(p).expanduser())
+
+    def _open_backups(self) -> None:
+        core.BACKUP_ROOT.mkdir(parents=True, exist_ok=True)
+        open_in_file_manager(core.BACKUP_ROOT)
+
+    def _scan_orphans(self) -> None:
+        try:
+            agy_dir = self._get_agy_dir()
+        except Exception as exc:
+            messagebox.showerror("目录错误", str(exc))
+            return
+        info = core.find_orphans(agy_dir)
+        n_sum = len(info["orphan_summaries"])
+        n_sub = len(info["orphan_subagents"])
+        n_ann = len(info["orphan_anns"])
+        n_br = len(info["orphan_brains"])
+        msg = (
+            f"主会话：{info['valid_count']} 个  |  "
+            f"索引残留：{n_sum} 条  |  孤儿子代理：{n_sub} 个  |  孤儿注解：{n_ann} 个  |  孤儿 brain：{n_br} 个"
+        )
+        self.var_orphan_summary.set(msg)
+        self.log(f"[残留扫描] {msg}")
+
+    def _cleanup_local(self) -> None:
+        try:
+            agy_dir = self._get_agy_dir()
+        except Exception as exc:
+            messagebox.showerror("目录错误", str(exc))
+            return
+        info = core.find_orphans(agy_dir)
+        n_sum = len(info["orphan_summaries"])
+        n_sub = len(info["orphan_subagents"])
+        n_ann = len(info["orphan_anns"])
+        n_br = len(info["orphan_brains"])
+        if (n_sum + n_sub + n_ann + n_br) == 0:
+            self.log("扫描完成：没有发现已删除或孤儿残留会话。")
+            messagebox.showinfo("无需清理", f"当前 {info['valid_count']} 个主会话数据都很干净，没有发现已删除或孤儿残留。")
+            return
+        ok = messagebox.askyesno(
+            "确认清理已删除会话",
+            f"检测到以下已删除/无本体的残留数据（清理前会自动备份）：\n\n"
+            f"• conversation_summaries.db 残留索引：{n_sum} 条\n"
+            f"• 父会话已删除的子代理：{n_sub} 个\n"
+            f"• annotations 孤儿标题注解：{n_ann} 个\n"
+            f"• brain 孤儿目录：{n_br} 个\n\n"
+            f"确定立即清理吗？（不会影响现有的 {info['valid_count']} 个主会话及存活子代理）",
+        )
+        if not ok:
+            return
+        force = self.var_force.get()
+
+        def task() -> None:
+            res = core.cleanup_orphans(agy_dir, force=force, log=self.log)
+            self.root.after(0, self._refresh_local_stats)
+            self.root.after(0, self._scan_orphans)
+            self.root.after(
+                0,
+                lambda: messagebox.showinfo(
+                    "清理完成",
+                    f"已移除：索引 {res['removed_summaries']} 条 / 孤儿子代理 {res['removed_subagents']} 个 / "
+                    f"注解 {res['removed_anns']} 个 / 目录 {res['removed_brains']} 个。",
+                ),
+            )
+
+        self._run_bg(task)
+
+    def _confirm_mirror_if_needed(self) -> bool:
+        if not self.var_mirror.get():
+            return True
+        return messagebox.askyesno(
+            "确认完全镜像覆盖本地",
+            "你已勾选「完全镜像覆盖本地」。\n\n"
+            "这会先自动备份本机数据，然后用远端会话完整替换本机的 conversations / brain / annotations / conversation_summaries.db（本地独有会话会被移到备份）。\n\n"
+            "确定继续吗？",
+        )
+
+    # --- LAN / Tailscale actions ---
+    def _toggle_server(self) -> None:
+        if self.server and self.server.is_running:
+            self.server.stop()
+            self.server = None
+            self.btn_srv.configure(text="启动本机共享服务")
+            self.var_srv_status.set("共享服务：未启动")
+            return
+        try:
+            agy_dir = self._get_agy_dir(allow_missing=True)
+            t3_dir = self._get_t3_dir()
+            port = self._get_port()
+            machine = self.var_machine.get().strip() or socket.gethostname()
+            self._persist_cfg()
+            self.server = core.SyncShareServer(
+                agy_dir=agy_dir,
+                machine=machine,
+                port=port,
+                token=self.var_token.get(),
+                log=self.log,
+                t3_dir=t3_dir,
+            )
+            self.server.start()
+            self.btn_srv.configure(text="停止共享服务")
+            self.var_srv_status.set(f"监听中：0.0.0.0:{port}")
+        except Exception as exc:
+            messagebox.showerror("启动失败", str(exc))
+            self.log(f"[错误] 启动共享服务失败：{exc}")
+
+    def _run_bg(self, fn) -> None:
+        def wrapper() -> None:
+            try:
+                fn()
+            except Exception as exc:
+                self.log(f"[错误] {exc}")
+                self.root.after(0, lambda e=exc: messagebox.showerror("操作失败", str(e)))
+        threading.Thread(target=wrapper, daemon=True).start()
+
+    def _preview_peer(self) -> None:
+        peer = self.var_peer_ip.get().strip()
+        if not peer:
+            messagebox.showinfo("提示", "请先输入对方的 Tailscale 或局域网 IP。")
+            return
+        self._persist_cfg()
+        self.log(f"正在连接 {peer} ...")
+
+        def task() -> None:
+            info = core.fetch_peer_info(peer, token=self.var_token.get())
+            titles = "、".join(info.get("titles", [])[:4])
+            t3 = info.get("t3") or {}
+            t3_part = (
+                f"  |  T3：{t3.get('projects', 0)} 项目/{t3.get('threads', 0)} 线程 ({t3.get('size_mb', 0)} MB)"
+                if t3.get("exists")
+                else ""
+            )
+            text = (
+                f"已连接：{info.get('machine', '?')}  |  AGY：{info.get('conversations', 0)} 会话/"
+                f"{info.get('annotations', 0)} 注解 ({info.get('size_mb', 0)} MB){t3_part}\n"
+                f"示例标题：{titles or '（无）'}"
+            )
+            self.root.after(0, lambda: self.var_peer_summary.set(text))
+            self.log(
+                f"对方 {info.get('machine')} 在线：AGY {info.get('conversations')} 会话 ({info.get('size_mb')} MB)"
+                + (f"，T3 {t3.get('threads', 0)} 线程 ({t3.get('size_mb', 0)} MB)" if t3.get("exists") else "")
+            )
+
+        self._run_bg(task)
+
+    def _format_sync_done_message(self, headline: str, stats: dict) -> str:
+        lines = [headline]
+        if stats.get("t3_restored"):
+            lines.append(f"• 已恢复 T3 Code：{stats.get('t3_projects', 0)} 个项目，{stats.get('t3_threads', 0)} 个线程（{stats.get('t3_dir', '')}）")
+        if stats.get("plugin_enabled_updated"):
+            lines.append(f"• 已同步插件启用/停用状态：{stats['plugin_enabled_updated']} 项")
+        if stats.get("pruned_extras"):
+            lines.append(f"• 已镜像精简多余目录/文件：{stats['pruned_extras']} 项（已移至备份目录）")
+        if stats.get("missing_runtimes"):
+            lines.append(f"• 检测到新机缺少底层工具：{', '.join(stats['missing_runtimes'])}")
+        if stats.get("missing_plugins"):
+            lines.append(f"• 检测到新机缺少启用插件：{', '.join(stats['missing_plugins'][:6])}" + (f" 等 {len(stats['missing_plugins'])} 个" if len(stats["missing_plugins"]) > 6 else ""))
+        manual_logs = stats.get("manual_logs") or []
+        if manual_logs:
+            lines.append("")
+            lines.append("请在底部「运行日志」查看并按需执行以下手动命令：")
+            for m in manual_logs[:5]:
+                lines.append("• " + (m[:120] + "..." if len(m) > 120 else m))
+            if len(manual_logs) > 5:
+                lines.append(f"• （共 {len(manual_logs)} 条，详见运行日志）")
+            if stats.get("checklist_path"):
+                lines.append(f"清单文件：{stats['checklist_path']}")
+        elif not stats.get("applied_extras"):
+            lines.append("")
+            lines.append("提示：本次仅同步了 Antigravity 会话数据；如需同步 T3/插件/Skills/MCP/规则，请勾选对应项。")
+        lines.append("")
+        lines.append("请重启 Antigravity / T3 Code 使改动生效。")
+        return "\n".join(lines)
+
+    def _show_sync_done_dialog(self, headline: str, stats: dict) -> None:
+        manual_commands = stats.get("manual_commands") or []
+        manual_logs = stats.get("manual_logs") or []
+        checklist_path = stats.get("checklist_path") or ""
+
+        if not manual_commands:
+            msg = self._format_sync_done_message(headline, stats)
+            messagebox.showinfo("同步完成", msg)
+            return
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("同步完成")
+        dlg.geometry("760x560")
+        dlg.minsize(640, 420)
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        summary_lines = [headline]
+        if stats.get("t3_restored"):
+            summary_lines.append(f"• 已恢复 T3 Code：{stats.get('t3_projects', 0)} 个项目，{stats.get('t3_threads', 0)} 个线程（{stats.get('t3_dir', '')}）")
+        if stats.get("plugin_enabled_updated"):
+            summary_lines.append(f"• 已同步插件启用/停用状态：{stats['plugin_enabled_updated']} 项")
+        if stats.get("pruned_extras"):
+            summary_lines.append(f"• 已镜像精简多余目录/文件：{stats['pruned_extras']} 项（已移至备份目录）")
+        if stats.get("missing_runtimes"):
+            summary_lines.append(f"• 检测到新机缺少底层工具：{', '.join(stats['missing_runtimes'])}")
+        if stats.get("missing_plugins"):
+            mp = stats["missing_plugins"]
+            extra = f" 等 {len(mp)} 个" if len(mp) > 6 else ""
+            summary_lines.append(f"• 检测到新机缺少启用插件：{', '.join(mp[:6])}{extra}")
+
+        top_frame = ttk.Frame(dlg, padding=(14, 12, 14, 6))
+        top_frame.pack(fill="x")
+        ttk.Label(top_frame, text="\n".join(summary_lines), justify="left", wraplength=720).pack(anchor="w")
+
+        hint_text = "以下命令不含标签或省略号，点击右侧「复制」即可直接粘贴到 PowerShell / 终端执行："
+        ttk.Label(top_frame, text=hint_text, foreground="#0b5394").pack(anchor="w", pady=(8, 0))
+
+        # Scrollable list of pure copyable commands
+        container = ttk.Frame(dlg, padding=(14, 0, 14, 6))
+        container.pack(fill="both", expand=True)
+        canvas = tk.Canvas(container, highlightthickness=0)
+        vsb = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
+        inner = ttk.Frame(canvas)
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+        canvas.configure(yscrollcommand=vsb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        def _on_wheel(event) -> None:
+            if getattr(event, "num", None) == 4:
+                canvas.yview_scroll(-1, "units")
+                return
+            if getattr(event, "num", None) == 5:
+                canvas.yview_scroll(1, "units")
+                return
+            delta = -1 * (event.delta // 120) if event.delta else 0
+            if delta:
+                canvas.yview_scroll(delta, "units")
+
+        def _bind_wheel(_e) -> None:
+            canvas.bind_all("<MouseWheel>", _on_wheel)
+            canvas.bind_all("<Button-4>", _on_wheel)
+            canvas.bind_all("<Button-5>", _on_wheel)
+
+        def _unbind_wheel(_e=None) -> None:
+            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                try:
+                    canvas.unbind_all(seq)
+                except Exception:
+                    pass
+
+        canvas.bind("<Enter>", _bind_wheel)
+        canvas.bind("<Leave>", _unbind_wheel)
+
+        def _copy_text(text: str, btn: ttk.Button, orig_label: str) -> None:
+            dlg.clipboard_clear()
+            dlg.clipboard_append(text)
+            btn.configure(text="已复制")
+            dlg.after(1200, lambda: btn.winfo_exists() and btn.configure(text=orig_label))
+
+        all_cmds_text = "\n".join(item["command"] for item in manual_commands if item.get("command"))
+
+        for item in manual_commands:
+            card = ttk.LabelFrame(inner, text=item["title"], padding=(8, 5))
+            card.pack(fill="x", pady=(0, 6))
+            if item.get("note"):
+                ttk.Label(card, text=item["note"], foreground="#555555").pack(anchor="w", pady=(0, 3))
+            row = ttk.Frame(card)
+            row.pack(fill="x")
+            cmd_str = item["command"]
+            lines_est = max(1, min(4, (len(cmd_str) // 82) + 1))
+            txt = tk.Text(row, height=lines_est, font=("Consolas", 9), wrap="char", relief="solid", borderwidth=1)
+            txt.insert("1.0", cmd_str)
+            txt.configure(state="disabled")
+            txt.pack(side="left", fill="x", expand=True, padx=(0, 8))
+            btn_copy = ttk.Button(row, text="复制", width=8)
+            btn_copy.configure(command=lambda c=cmd_str, b=btn_copy: _copy_text(c, b, "复制"))
+            btn_copy.pack(side="right", anchor="n")
+
+        cmd_set = {item["command"] for item in manual_commands}
+        title_prefixes = tuple(f"[{item['title']}]" for item in manual_commands)
+        extra_notes = [
+            m for m in manual_logs
+            if m not in cmd_set and not m.startswith(title_prefixes)
+        ]
+        if extra_notes:
+            note_frame = ttk.LabelFrame(inner, text="其他提醒", padding=(8, 5))
+            note_frame.pack(fill="x", pady=(2, 6))
+            ttk.Label(note_frame, text="\n".join(f"• {n}" for n in extra_notes), justify="left", wraplength=690).pack(anchor="w")
+
+        foot = ttk.Frame(dlg, padding=(14, 6, 14, 12))
+        foot.pack(fill="x")
+        if checklist_path:
+            ttk.Label(foot, text=f"清单文件：{checklist_path}", foreground="#555555").pack(anchor="w", pady=(0, 6))
+        ttk.Label(foot, text="请重启 Antigravity / T3 Code 使改动生效。", foreground="#274e13").pack(side="left")
+
+        def _close_dlg() -> None:
+            _unbind_wheel()
+            dlg.destroy()
+
+        dlg.protocol("WM_DELETE_WINDOW", _close_dlg)
+
+        btn_close = ttk.Button(foot, text="确定", width=10, command=_close_dlg)
+        btn_close.pack(side="right")
+        if checklist_path and Path(checklist_path).exists():
+            ttk.Button(foot, text="打开清单文件", command=lambda p=checklist_path: open_in_file_manager(p)).pack(side="right", padx=(0, 6))
+        btn_all = ttk.Button(foot, text="一键复制全部命令")
+        btn_all.configure(command=lambda: _copy_text(all_cmds_text, btn_all, "一键复制全部命令"))
+        btn_all.pack(side="right", padx=(0, 6))
+
+    def _pull_peer(self) -> None:
+        peer = self.var_peer_ip.get().strip()
+        if not peer:
+            messagebox.showinfo("提示", "请先输入对方的 Tailscale 或局域网 IP。")
+            return
+        agy_dir = self._get_agy_dir(allow_missing=True)
+        t3_dir = self._get_t3_dir()
+        if not self._confirm_mirror_if_needed():
+            return
+        self._persist_cfg()
+        force = self.var_force.get()
+        mirror = self.var_mirror.get()
+        extras = self._get_extras()
+
+        def task() -> None:
+            stats = core.download_and_apply_from_peer(
+                peer, agy_dir, token=self.var_token.get(), force=force, mirror=mirror, extras=extras, log=self.log, t3_dir=t3_dir
+            )
+            self.root.after(0, self._refresh_local_stats)
+            self.root.after(
+                0, lambda s=stats: self._show_sync_done_dialog("已下载并同步远端 AI 数据！", s)
+            )
+
+        self._run_bg(task)
+
+    # --- Offline bundle (export/import clean .zip) ---
+    def _export_zip_bundle(self) -> None:
+        agy_dir = self._get_agy_dir(allow_missing=True)
+        t3_dir = self._get_t3_dir()
+        extras = self._get_extras()
+        if not any(extras.values()):
+            messagebox.showinfo("提示", "请至少勾选一项要导出的数据。")
+            return
+        if extras.get("core_agy") and not agy_dir.exists() and not (extras.get("t3") and t3_dir.exists()):
+            messagebox.showerror("目录错误", f"数据目录不存在：{agy_dir}")
+            return
+        machine = self.var_machine.get().strip() or socket.gethostname()
+        default_name = f"{core.BUNDLE_PREFIX}-{machine}.zip"
+        dest = filedialog.asksaveasfilename(
+            title="导出 Ai Sync 数据包",
+            defaultextension=".zip",
+            initialfile=default_name,
+            filetypes=[("ZIP 数据包", "*.zip")],
+        )
+        if not dest:
+            return
+        dest_path = Path(dest)
+        self._persist_cfg()
+
+        def task() -> None:
+            manifest = core.build_bundle(agy_dir, dest_path, machine, extras=extras, log=self.log, t3_dir=t3_dir)
+            self.root.after(
+                0,
+                lambda: messagebox.showinfo(
+                    "导出成功",
+                    f"已导出：{dest_path.name}（{manifest['zip_size_mb']} MB）\n"
+                    "可在另一台机器点击「导入数据包」完成恢复。",
+                ),
+            )
+            if os.name == "nt" or sys.platform == "darwin":
+                open_in_file_manager(dest_path.parent)
+
+        self._run_bg(task)
+
+    def _import_zip_bundle(self) -> None:
+        agy_dir = self._get_agy_dir(allow_missing=True)
+        t3_dir = self._get_t3_dir()
+        src = filedialog.askopenfilename(
+            title="选择 Ai Sync 数据包 (.zip)",
+            filetypes=[("ZIP 数据包", "*.zip"), ("所有文件", "*.*")],
+        )
+        if not src:
+            return
+        if not self._confirm_mirror_if_needed():
+            return
+        self._persist_cfg()
+        force = self.var_force.get()
+        mirror = self.var_mirror.get()
+        src_path = Path(src)
+
+        def task() -> None:
+            stats = core.apply_bundle(src_path, agy_dir, force=force, mirror=mirror, log=self.log, t3_dir=t3_dir)
+            self.root.after(0, self._refresh_local_stats)
+            self.root.after(
+                0, lambda s=stats, n=src_path.name: self._show_sync_done_dialog(f"已导入并恢复 {n}！", s)
+            )
+
+        self._run_bg(task)
+
+    def _on_close(self) -> None:
+        self._persist_cfg()
+        if self.server:
+            self.server.stop()
+        self.root.destroy()
+
+
+def main() -> None:
+    root = tk.Tk()
+    AiSyncApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
