@@ -1,8 +1,10 @@
-name: Build Ai Sync (Windows / macOS / Linux x64 & ARM64)
+name: Build Ai Sync (Windows / Linux x64 & ARM64)
 
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - ".github/workflows/build-mac.yml"
   workflow_dispatch:
 
 jobs:
@@ -32,26 +34,6 @@ jobs:
         with:
           name: AiSync-windows-x86_64
           path: dist/AiSync.exe
-          retention-days: 30
-
-  build-macos:
-    needs: test
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - name: Install PyInstaller and build AiSync.app
-        run: |
-          python -c "import tkinter; print('tkinter OK')"
-          python -m pip install --upgrade pip pyinstaller
-          pyinstaller --noconfirm --clean --windowed --name "AiSync" app.py
-          ditto -c -k --sequesterRsrc --keepParent dist/AiSync.app AiSync-macOS.zip
-      - uses: actions/upload-artifact@v4
-        with:
-          name: AiSync-macOS
-          path: AiSync-macOS.zip
           retention-days: 30
 
   build-linux-x64:

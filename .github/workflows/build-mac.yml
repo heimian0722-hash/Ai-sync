@@ -1,0 +1,35 @@
+name: Build Ai Sync (macOS)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "app.py"
+      - "sync_core.py"
+      - "build_mac.sh"
+      - "tests/**"
+      - ".github/workflows/build-mac.yml"
+  workflow_dispatch:
+
+jobs:
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Check tkinter & run unit tests
+        run: |
+          python -c "import tkinter; print('tkinter OK')"
+          python -m unittest discover -s tests -v
+      - name: Install PyInstaller and build AiSync.app
+        run: |
+          python -m pip install --upgrade pip pyinstaller
+          pyinstaller --noconfirm --clean --windowed --name "AiSync" app.py
+          ditto -c -k --sequesterRsrc --keepParent dist/AiSync.app AiSync-macOS.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AiSync-macOS
+          path: AiSync-macOS.zip
+          retention-days: 30
