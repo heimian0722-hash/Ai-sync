@@ -3282,6 +3282,73 @@ def _zip_info_mtime(info: zipfile.ZipInfo) -> float:
     return dt.datetime(*info.date_time).timestamp()
 
 
+def inspect_bundle(zip_path: Path) -> dict:
+    """Inspect a sync .zip bundle without extracting it: reports included software & counts."""
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        names = set(zf.namelist())
+        manifest: dict = {}
+        if "manifest.json" in names:
+            try:
+                manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+            except Exception:
+                manifest = {}
+
+    has_agy = any(
+        n == SUMMARIES_DB or n.startswith((f"{CONVS_DIR}/", "brain/", "annotations/", "chapter_titles/", "media_cas/"))
+        for n in names
+    )
+    has_t3 = any(n.startswith("_t3/") for n in names)
+    has_oc = any(n.startswith("_opencode/") for n in names)
+
+    extra_group_prefixes = {
+        "rules": ("_extra/gemini/GEMINI.md", "_extra/gemini/config/rules/"),
+        "skills": ("_extra/gemini/config/skills/",),
+        "agents_skills": ("_extra/agents/skills/",),
+        "mcp": ("_extra/antigravity/mcp_config.json", "_extra/gemini/config/mcp_config.json"),
+        "plugins": ("_extra/gemini/config/plugins/", "_extra/antigravity/plugin_data/"),
+        "env": ("_extra/antigravity/scripts/", "_extra/gemini/config/hooks.json", "_extra/codex/", "_extra/home/gitconfig"),
+        "ssh": ("_extra/home/ssh/",),
+    }
+    present_extras: list[str] = []
+    for grp, prefs in extra_group_prefixes.items():
+        if any(n == p or n.startswith(p) for n in names for p in prefs):
+            present_extras.append(grp)
+
+    return {
+        "machine": str(manifest.get("machine") or ""),
+        "created_at": str(manifest.get("created_at") or ""),
+        "zip_size_mb": round(zip_path.stat().st_size / (1024 * 1024), 2) if zip_path.exists() else 0.0,
+        "has_agy": has_agy,
+        "conversations_count": int(manifest.get("conversations_count") or 0),
+        "annotations_count": int(manifest.get("annotations_count") or 0),
+        "has_t3": has_t3,
+        "t3_projects_count": int(manifest.get("t3_projects_count") or 0),
+        "t3_threads_count": int(manifest.get("t3_threads_count") or 0),
+        "has_opencode": has_oc,
+        "opencode_sessions_count": int(manifest.get("opencode_sessions_count") or 0),
+        "opencode_keys_count": int(manifest.get("opencode_keys_count") or 0),
+        "present_extras": present_extras,
+    }
+
+
+def _extra_group_for_key(key: str) -> str:
+    if key in ("rules", "rules_dir"):
+        return "rules"
+    if key == "skills":
+        return "skills"
+    if key == "agents_skills":
+        return "agents_skills"
+    if key in ("mcp", "mcp_global"):
+        return "mcp"
+    if key in ("plugins", "powertools_settings"):
+        return "plugins"
+    if key in ("scripts", "hooks", "codex_config", "codex_auth", "gitconfig"):
+        return "env"
+    if key == "ssh":
+        return "ssh"
+    return key
+
+
 def apply_bundle(
     zip_path: Path,
     agy_dir: Path,
@@ -3291,6 +3358,7 @@ def apply_bundle(
     t3_dir: Path | None = None,
     oc_data_dir: Path | None = None,
     oc_config_dir: Path | None = None,
+    selected_items: dict[str, bool] | None = None,
 ) -> dict:
     with zipfile.ZipFile(zip_path, "r") as zf_probe:
         names = zf_probe.namelist()
@@ -3301,14 +3369,32 @@ def apply_bundle(
     has_t3 = any(n.startswith("_t3/") for n in names)
     has_oc = any(n.startswith("_opencode/") for n in names)
 
-    if has_agy:
+    want_agy = True if selected_items is None else bool(selected_items.get("core_agy", False))
+    want_t3 = True if selected_items is None else bool(selected_items.get("t3", False))
+    want_oc = True if selected_items is None else bool(selected_items.get("opencode", False))
+
+    will_agy = has_agy and want_agy
+    will_t3 = has_t3 and want_t3
+    will_oc = has_oc and want_oc
+
+    if selected_items is not None:
+        any_wanted_extra = any(
+            any(n == p or n.startswith(p) for n in names)
+            for k, (arc_p, _) in EXTRA_ITEMS.items()
+            for p in (arc_p,)
+            if selected_items.get(_extra_group_for_key(k), False)
+        )
+        if not (will_agy or will_t3 or will_oc or any_wanted_extra):
+            raise RuntimeError("数据包中不包含当前已勾选的任何软件或部署项，未修改本机数据。")
+
+    if will_agy:
         running = is_antigravity_running()
         if running and not force:
             raise RuntimeError(
                 f"检测到 Antigravity 正在运行（{', '.join(running)}）。\n"
                 "请先完全退出 Antigravity 再同步（避免 SQLite WAL 写入冲突），或勾选「忽略运行中检查」。"
             )
-    if has_t3:
+    if will_t3:
         t3_running = is_t3_running()
         if t3_running and not force:
             hint = "请先执行 `systemctl --user stop t3code.service`（或 `t3 service stop`）" if sys.platform.startswith("linux") else "请先完全退出 T3 Code"
@@ -3316,7 +3402,7 @@ def apply_bundle(
                 f"检测到 T3 Code 正在运行（{', '.join(t3_running)}）。\n"
                 f"{hint}后再恢复 T3 数据（避免 SQLite WAL 写入冲突），或勾选「忽略运行中检查」。"
             )
-    if has_oc:
+    if will_oc:
         oc_running = is_opencode_running()
         if oc_running and not force:
             raise RuntimeError(
@@ -3327,10 +3413,14 @@ def apply_bundle(
     target_t3_dir = t3_dir or default_t3_dir()
     target_oc_data_dir = oc_data_dir or default_opencode_data_dir()
     target_oc_config_dir = oc_config_dir or default_opencode_config_dir()
-    agy_dir.mkdir(parents=True, exist_ok=True)
-    backup_dir = backup_local_state(agy_dir)
+    if will_agy:
+        agy_dir.mkdir(parents=True, exist_ok=True)
+        backup_dir = backup_local_state(agy_dir)
+    else:
+        backup_dir = BACKUP_ROOT / dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup_dir.mkdir(parents=True, exist_ok=True)
     if log:
-        log(f"已自动备份本机数据到：{backup_dir}")
+        log(f"已自动备份将要变更的本机数据到：{backup_dir}")
 
     stats = {
         "conv_written": 0,
@@ -3365,7 +3455,7 @@ def apply_bundle(
             zf.extractall(extract_dir)
             infos = {i.filename: i for i in zf.infolist()}
 
-        if has_agy:
+        if will_agy:
             if mirror:
                 if log:
                     log("同步模式：完全镜像覆盖本地 Antigravity（以远端为准）...")
@@ -3438,7 +3528,7 @@ def apply_bundle(
         target_home = str(Path.home())
 
         applied_extras: list[str] = []
-        if has_t3:
+        if will_t3:
             t3_restore_stats = _restore_t3_dir(
                 extract_dir / "_t3",
                 target_t3_dir,
@@ -3456,7 +3546,7 @@ def apply_bundle(
                 stats["t3_projects"] = int(t3_restore_stats.get("projects") or 0)
                 stats["t3_threads"] = int(t3_restore_stats.get("threads") or 0)
                 stats["t3_files"] = int(t3_restore_stats.get("files") or 0)
-        if has_oc:
+        if will_oc:
             oc_restore_stats = _restore_opencode_dir(
                 extract_dir / "_opencode",
                 target_oc_data_dir,
@@ -3477,6 +3567,8 @@ def apply_bundle(
         skipped_links: set[str] = set()
         skipped_errors: list[str] = []
         for k, (arc_prefix, host_path) in EXTRA_ITEMS.items():
+            if selected_items is not None and not selected_items.get(_extra_group_for_key(k), False):
+                continue
             src_extra = extract_dir / arc_prefix
             if not src_extra.exists():
                 continue
@@ -3560,7 +3652,9 @@ def apply_bundle(
             except OSError:
                 pass
 
-        mcp_targets = _collect_all_local_mcp_files()
+        mcp_targets = _collect_all_local_mcp_files() if (
+            "mcp" in applied_extras or "mcp_global" in applied_extras or "plugins" in applied_extras
+        ) else []
         created_data_dirs: list[str] = []
         for mp in mcp_targets:
             modified, cdirs = _rewrite_home_in_mcp_file(mp, source_home, target_home, node_env=node_env)
@@ -3570,7 +3664,7 @@ def apply_bundle(
         created_data_dirs = sorted(set(created_data_dirs))
 
         daemon_dropin_updated = False
-        if sys.platform.startswith("linux"):
+        if sys.platform.startswith("linux") and (will_agy or "mcp" in applied_extras or "mcp_global" in applied_extras or "plugins" in applied_extras):
             _, daemon_dropin_updated = _ensure_linux_daemon_dropin(
                 npm_prefix=str(node_env.get("npm_prefix") or ""), log=log
             )
@@ -3592,7 +3686,8 @@ def apply_bundle(
                     log(f"[Skills 增量合并] {sk_dir} {cnt_note}")
 
         pm_src = extract_dir / "plugins-manifest.txt"
-        if pm_src.exists():
+        if pm_src.exists() and "plugins" in applied_extras:
+            agy_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(pm_src, agy_dir / "plugins-manifest.txt")
 
         plugin_enabled = manifest_data.get("plugin_enabled")
@@ -3604,9 +3699,12 @@ def apply_bundle(
         "mcp" in applied_extras or "mcp_global" in applied_extras or "plugins" in applied_extras or rewritten_mcp_files
     ) else {}
 
-    missing_runtimes, present_runtimes = _check_missing_runtimes()
+    need_agy_env_checks = will_agy or any(
+        k in applied_extras for k in ("rules", "rules_dir", "skills", "agents_skills", "mcp", "mcp_global", "plugins")
+    )
+    missing_runtimes, present_runtimes = _check_missing_runtimes() if need_agy_env_checks else ([], [])
     source_plugins = manifest_data.get("source_plugins") if isinstance(manifest_data.get("source_plugins"), dict) else {}
-    missing_plugins = _detect_missing_plugins(source_plugins)
+    missing_plugins = _detect_missing_plugins(source_plugins) if "plugins" in applied_extras or will_agy else []
     stats["missing_runtimes"] = [r["cmd"] for r in missing_runtimes]
     stats["missing_plugins"] = [str(p["name"]) for p in missing_plugins if p.get("enabled", True)]
     stats["applied_extras"] = applied_extras
@@ -3729,10 +3827,15 @@ class SyncShareServer:
                     self.wfile.write(body)
                 elif parsed.path == "/api/bundle":
                     qs = urllib.parse.parse_qs(parsed.query)
-                    raw_extras = qs.get("extras", [""])[0]
-                    req_extras = {k: True for k in raw_extras.split(",") if k.strip()} if raw_extras else {}
+                    if "extras" in qs:
+                        raw_extras = qs.get("extras", [""])[0]
+                        req_extras = {k: True for k in raw_extras.split(",") if k.strip()}
+                        req_extras["core_agy"] = req_extras.get("core_agy", False)
+                    else:
+                        req_extras = {}
                     if parent.log:
-                        parent.log(f"[局域网服务] 收到来自 {self.client_address[0]} 的下载请求，开始打包...")
+                        sel_list = [k for k, v in req_extras.items() if v] if "extras" in qs else ["core_agy(legacy)"]
+                        parent.log(f"[局域网服务] 收到来自 {self.client_address[0]} 的请求，同步范围：{', '.join(sel_list) or '空'}")
                     with tempfile.TemporaryDirectory(prefix="ai_sync_srv_") as tmp:
                         zp = Path(tmp) / f"{BUNDLE_PREFIX}-{parent.machine}.zip"
                         build_bundle(
@@ -3815,11 +3918,9 @@ def download_and_apply_from_peer(
 ) -> dict:
     base = normalize_peer_url(peer)
     extra_keys = [k for k, v in (extras or {}).items() if v]
-    url = f"{base}/api/bundle"
-    if extra_keys:
-        url += f"?extras={urllib.parse.quote(','.join(extra_keys))}"
+    url = f"{base}/api/bundle?extras={urllib.parse.quote(','.join(extra_keys))}"
     if log:
-        log(f"正在从 {base} 下载同步数据包...")
+        log(f"正在从 {base} 下载数据包（请求项：{', '.join(extra_keys) or '无'}）...")
     req = urllib.request.Request(url)
     if token.strip():
         req.add_header("X-AiSync-Token", token.strip())
@@ -3852,4 +3953,5 @@ def download_and_apply_from_peer(
             t3_dir=t3_dir,
             oc_data_dir=oc_data_dir,
             oc_config_dir=oc_config_dir,
+            selected_items=extras,
         )

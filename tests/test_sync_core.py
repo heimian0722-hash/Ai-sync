@@ -437,6 +437,101 @@ class AiSyncTests(unittest.TestCase):
                 finally:
                     srv.stop()
 
+    def test_selective_import_only_restores_checked_software_and_skips_others(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_agy = _make_agy_dir(root / "src_agy", title="Do Not Restore")
+            src_t3 = _make_t3_dir(root / "src_t3", src_home=str(root / "src_home"))
+            src_oc_data, src_oc_cfg = _make_opencode_dirs(root / "src_home")
+            zip_path = root / "full-bundle.zip"
+
+            dst_agy = root / "dst_agy"
+            dst_t3 = root / "dst_t3"
+            dst_oc_data = root / "dst_home" / ".local" / "share" / "opencode"
+            dst_oc_cfg = root / "dst_home" / ".config" / "opencode"
+
+            with mock.patch.object(core, "BACKUP_ROOT", root / "backups"):
+                core.build_bundle(
+                    src_agy,
+                    zip_path,
+                    machine="AllThree",
+                    extras={"core_agy": True, "t3": True, "opencode": True},
+                    t3_dir=src_t3,
+                    oc_data_dir=src_oc_data,
+                    oc_config_dir=src_oc_cfg,
+                )
+                binfo = core.inspect_bundle(zip_path)
+                self.assertTrue(binfo["has_agy"])
+                self.assertTrue(binfo["has_t3"])
+                self.assertTrue(binfo["has_opencode"])
+
+                # Even when Antigravity & T3 are running, OpenCode-only restore must succeed & isolate
+                with mock.patch.object(core, "is_antigravity_running", return_value=["antigravity"]), \
+                     mock.patch.object(core, "is_t3_running", return_value=["t3"]), \
+                     mock.patch.object(core, "is_opencode_running", return_value=[]):
+                    stats = core.apply_bundle(
+                        zip_path,
+                        dst_agy,
+                        force=False,
+                        t3_dir=dst_t3,
+                        oc_data_dir=dst_oc_data,
+                        oc_config_dir=dst_oc_cfg,
+                        selected_items={"core_agy": False, "t3": False, "opencode": True},
+                    )
+            self.assertTrue(stats["oc_restored"])
+            self.assertFalse(stats["t3_restored"])
+            self.assertEqual(stats["conv_written"], 0)
+            self.assertFalse((dst_agy / "conversations").exists())
+            self.assertFalse((dst_t3 / "userdata" / "statev2.sqlite").exists())
+            self.assertTrue((dst_oc_data / "opencode.db").exists())
+
+    def test_lan_server_selective_opencode_only_does_not_pack_agy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_agy = _make_agy_dir(root / "srv_agy", title="Should Not Transfer")
+            src_t3 = _make_t3_dir(root / "srv_t3", src_home=str(root / "srv_home"))
+            src_oc_data, src_oc_cfg = _make_opencode_dirs(root / "srv_home")
+            dst_agy = root / "cli_agy"
+            dst_t3 = root / "cli_t3"
+            dst_oc_data = root / "cli_home" / ".local" / "share" / "opencode"
+            dst_oc_cfg = root / "cli_home" / ".config" / "opencode"
+
+            srv = core.SyncShareServer(
+                src_agy,
+                machine="Srv",
+                port=0,
+                t3_dir=src_t3,
+                oc_data_dir=src_oc_data,
+                oc_config_dir=src_oc_cfg,
+            )
+            import socket
+            with contextlib.closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
+                s.bind(("127.0.0.1", 0))
+                srv.port = s.getsockname()[1]
+
+            with mock.patch.object(core, "BACKUP_ROOT", root / "backups"), \
+                 mock.patch.object(core, "is_antigravity_running", return_value=["antigravity"]), \
+                 mock.patch.object(core, "is_t3_running", return_value=["t3"]), \
+                 mock.patch.object(core, "is_opencode_running", return_value=[]):
+                srv.start()
+                try:
+                    stats = core.download_and_apply_from_peer(
+                        f"127.0.0.1:{srv.port}",
+                        dst_agy,
+                        force=False,
+                        extras={"core_agy": False, "t3": False, "opencode": True},
+                        t3_dir=dst_t3,
+                        oc_data_dir=dst_oc_data,
+                        oc_config_dir=dst_oc_cfg,
+                    )
+                finally:
+                    srv.stop()
+            self.assertTrue(stats["oc_restored"])
+            self.assertFalse(stats["t3_restored"])
+            self.assertFalse((dst_agy / "conversations").exists())
+            self.assertFalse((dst_t3 / "userdata" / "statev2.sqlite").exists())
+            self.assertTrue((dst_oc_cfg / "opencode.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
