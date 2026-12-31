@@ -60,6 +60,11 @@ T3_USER_DIRS = (
 T3_SKIP_DIRS = {"log", "logs", "crashes", "cache", "caches", "node_modules", ".git", "__pycache__"}
 T3_EPHEMERAL_SECRET_PREFIXES = ("cloud-health-jti-", "cloud-health-nonce-", "dpop-proof-")
 
+OPENCODE_DB_NAME = "opencode.db"
+OPENCODE_SKIP_DIRS = {"log", "logs", "repos", "bin", "shell", "locks", "pty", "node_modules", ".git", "__pycache__", "cli"}
+OPENCODE_SENSITIVE_FILES = ("opencode.json", "opencode.jsonc", "service.json", "auth.json", ".env")
+OPENCODE_COMMON_ENV_VARS = ("SUB2API_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENCODE_API_KEY")
+
 EXTRA_ITEMS: dict[str, tuple[str, Path]] = {
     # key -> (arc_prefix, host_path)
     "rules": ("_extra/gemini/GEMINI.md", Path.home() / ".gemini" / "GEMINI.md"),
@@ -1097,6 +1102,7 @@ def _write_migration_checklist(
     present_runtimes: list[str] | None = None,
     missing_plugins: list[dict[str, object]] | None = None,
     t3_stats: dict[str, object] | None = None,
+    oc_stats: dict[str, object] | None = None,
 ) -> tuple[Path, list[str], list[dict[str, str]]]:
     is_win = os.name == "nt"
     is_linux = sys.platform.startswith("linux")
@@ -1111,6 +1117,7 @@ def _write_migration_checklist(
     mcp_verify = mcp_verify or {}
     missing_plugins = missing_plugins or []
     t3_stats = t3_stats or {}
+    oc_stats = oc_stats or {}
     if missing_runtimes is None or present_runtimes is None:
         missing_runtimes, present_runtimes = _check_missing_runtimes()
 
@@ -1339,6 +1346,23 @@ def _write_migration_checklist(
         elif not shutil.which("t3"):
             manual_logs.append("[T3 Code] 新机尚未检测到 `t3` 命令，恢复的 `~/.t3` 数据将在安装并启动 T3 Code 后自动生效。")
 
+    if oc_stats.get("restored"):
+        lines.extend([
+            "### 3c. OpenCode 配置、模型密钥与会话恢复确认",
+            f"- 配置目录：`{oc_stats.get('config_dir', '')}`",
+            f"- 数据目录：`{oc_stats.get('data_dir', '')}`",
+            f"- 已恢复会话：{oc_stats.get('sessions', 0)} 个，模型密钥/凭据：{oc_stats.get('keys', 0)} 组，文件：{oc_stats.get('files', 0)} 个",
+        ])
+        env_names = list(oc_stats.get("env_var_names") or [])
+        if env_names:
+            lines.append(f"- 已随 `.env` 同步引用环境变量：`{', '.join(env_names)}`（位于 `{oc_stats.get('config_dir', '')}/.env`）")
+        lines.append("")
+        if shutil.which("opencode"):
+            lines.extend(["重启 OpenCode 后可运行以下命令验证模型与配置：", "```powershell" if is_win else "```bash", "opencode models", "```", ""])
+            _add_cmd("验证 OpenCode 模型与密钥", "opencode models", "核对同步后的模型配置与 API Key")
+        else:
+            manual_logs.append("[OpenCode] 新机尚未检测到 `opencode` 命令，安装后会自动读取恢复的配置与模型密钥。")
+
     if "ssh" in applied_extras:
         lines.extend([
             "### 3. 验证 SSH 密钥",
@@ -1510,6 +1534,103 @@ def default_t3_dir() -> Path:
         return dirs[0]
     env_home = os.environ.get("T3CODE_HOME", "").strip()
     return Path(env_home).expanduser() if env_home else (Path.home() / ".t3")
+
+
+def detect_opencode_config_dirs() -> list[Path]:
+    """Auto-discover OpenCode config directories (~/.config/opencode across Windows/macOS/Linux)."""
+    home = Path.home()
+    raw: list[Path] = []
+    for env_key in ("OPENCODE_CONFIG_DIR",):
+        v = os.environ.get(env_key, "").strip()
+        if v:
+            raw.append(Path(v).expanduser())
+    cfg_file_env = os.environ.get("OPENCODE_CONFIG", "").strip()
+    if cfg_file_env:
+        raw.append(Path(cfg_file_env).expanduser().parent)
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg_cfg:
+        raw.append(Path(xdg_cfg).expanduser() / "opencode")
+    raw.append(home / ".config" / "opencode")
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA", "").strip()
+        if appdata:
+            raw.append(Path(appdata) / "opencode")
+
+    seen: set[str] = set()
+    out: list[Path] = []
+    for p in raw:
+        if not p.exists():
+            continue
+        key = os.path.normcase(str(p.resolve(strict=False)))
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    out.sort(
+        key=lambda p: (
+            (10 if (p / "opencode.json").exists() or (p / "opencode.jsonc").exists() else 0)
+            + (3 if (p / "service.json").exists() else 0)
+        ),
+        reverse=True,
+    )
+    return out
+
+
+def default_opencode_config_dir() -> Path:
+    dirs = detect_opencode_config_dirs()
+    if dirs:
+        return dirs[0]
+    env_dir = os.environ.get("OPENCODE_CONFIG_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    return (Path(xdg_cfg).expanduser() / "opencode") if xdg_cfg else (Path.home() / ".config" / "opencode")
+
+
+def detect_opencode_data_dirs() -> list[Path]:
+    """Auto-discover OpenCode data directories (~/.local/share/opencode across Windows/macOS/Linux)."""
+    home = Path.home()
+    raw: list[Path] = []
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    if xdg_data:
+        raw.append(Path(xdg_data).expanduser() / "opencode")
+    raw.append(home / ".local" / "share" / "opencode")
+    if os.name == "nt":
+        for env_key in ("LOCALAPPDATA", "APPDATA"):
+            base = os.environ.get(env_key, "").strip()
+            if base:
+                raw.append(Path(base) / "opencode")
+
+    seen: set[str] = set()
+    out: list[Path] = []
+    for p in raw:
+        if not p.exists():
+            continue
+        key = os.path.normcase(str(p.resolve(strict=False)))
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    out.sort(
+        key=lambda p: (
+            (10 if (p / OPENCODE_DB_NAME).exists() else 0)
+            + (5 if (p / "auth.json").exists() else 0)
+            + (2 if (p / "imported-skills").exists() or (p / "storage").exists() else 0)
+        ),
+        reverse=True,
+    )
+    return out
+
+
+def default_opencode_data_dir() -> Path:
+    dirs = detect_opencode_data_dirs()
+    if dirs:
+        return dirs[0]
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    return (Path(xdg_data).expanduser() / "opencode") if xdg_data else (Path.home() / ".local" / "share" / "opencode")
+
+
+def default_opencode_state_dir() -> Path:
+    xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+    return (Path(xdg_state).expanduser() / "opencode") if xdg_state else (Path.home() / ".local" / "state" / "opencode")
 
 
 def _classify_ipv4(ip: str, tailscale_ips: list[str], lan_ips: list[str]) -> None:
@@ -1993,6 +2114,403 @@ def _restore_t3_dir(
     return res
 
 
+def is_opencode_running() -> list[str]:
+    if os.name == "nt":
+        res = subprocess.run(
+            ["tasklist", "/FO", "CSV", "/NH"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        hits = []
+        for line in res.stdout.splitlines():
+            low = line.lower()
+            if '"opencode.exe"' in low or '"opencode-cli.exe"' in low:
+                hits.append(line.split(",")[0].strip('"'))
+        return sorted(set(hits))
+    if sys.platform == "darwin" or sys.platform.startswith("linux"):
+        hits = []
+        for pattern in ("opencode-cli", "opencode serve", "/opencode"):
+            flags = ["-fl", pattern] if sys.platform == "darwin" else ["-afl", pattern]
+            res = subprocess.run(["pgrep", *flags], capture_output=True, text=True, errors="replace")
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    low = line.lower()
+                    if (
+                        "aisync" not in low
+                        and "ai-sync" not in low
+                        and "opencode-pty" not in low
+                        and "pgrep" not in low
+                    ):
+                        hits.append("opencode")
+                        break
+        return sorted(set(hits))
+    return []
+
+
+def _query_opencode_counts(db_path: Path) -> tuple[int, int, int, int, list[str]]:
+    sessions = 0
+    messages = 0
+    projects = 0
+    credentials = 0
+    titles: list[str] = []
+    if not db_path.exists():
+        return sessions, messages, projects, credentials, titles
+    try:
+        with contextlib.closing(
+            sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=5)
+        ) as con:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "project" in tables:
+                projects = con.execute("SELECT COUNT(*) FROM project").fetchone()[0]
+            if "session_v2" in tables:
+                sessions = con.execute("SELECT COUNT(*) FROM session_v2").fetchone()[0]
+                for (t,) in con.execute(
+                    "SELECT title FROM session_v2 WHERE title IS NOT NULL AND title != '' ORDER BY time_updated DESC LIMIT 15"
+                ):
+                    if t and t not in titles:
+                        titles.append(t)
+            elif "session" in tables:
+                sessions = con.execute("SELECT COUNT(*) FROM session").fetchone()[0]
+            if "session_message" in tables:
+                messages = con.execute("SELECT COUNT(*) FROM session_message").fetchone()[0]
+            elif "message" in tables:
+                messages = con.execute("SELECT COUNT(*) FROM message").fetchone()[0]
+            for tbl in ("credential", "account", "env_secret"):
+                if tbl in tables:
+                    credentials += con.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+    except Exception:
+        pass
+    return sessions, messages, projects, credentials, titles
+
+
+def _count_opencode_config_providers(cfg_dir: Path | None) -> tuple[int, int, list[str]]:
+    """Return (provider_count, inline_key_count, env_var_refs) from opencode.json/jsonc."""
+    if cfg_dir is None or not cfg_dir.exists():
+        return 0, 0, []
+    providers = 0
+    inline_keys = 0
+    env_refs: set[str] = set()
+    for fname in ("opencode.json", "opencode.jsonc"):
+        fp = cfg_dir / fname
+        if not fp.exists():
+            continue
+        try:
+            raw = fp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for m in re.finditer(r"\{env:([A-Za-z_][A-Za-z0-9_]*)\}", raw):
+            env_refs.add(m.group(1))
+        try:
+            data = json.loads(raw)
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            pmap = data.get("providers") or data.get("provider")
+            if isinstance(pmap, dict):
+                providers += len(pmap)
+                for pval in pmap.values():
+                    if not isinstance(pval, dict):
+                        continue
+                    for sec_key in ("settings", "options"):
+                        sec = pval.get(sec_key)
+                        if isinstance(sec, dict) and str(sec.get("apiKey") or "").strip():
+                            inline_keys += 1
+                    if str(pval.get("apiKey") or "").strip():
+                        inline_keys += 1
+    return providers, inline_keys, sorted(env_refs)
+
+
+def inspect_opencode_dir(oc_data_dir: Path | None, oc_config_dir: Path | None = None) -> dict:
+    """Summarize OpenCode sessions, projects, providers, and model keys (excluding logs/repos bloat)."""
+    cfg_dir = oc_config_dir or default_opencode_config_dir()
+    data_exists = oc_data_dir is not None and oc_data_dir.exists()
+    cfg_exists = cfg_dir.exists()
+    if not data_exists and not cfg_exists:
+        return {
+            "exists": False,
+            "path": str(oc_data_dir or ""),
+            "config_path": str(cfg_dir),
+            "sessions": 0,
+            "messages": 0,
+            "projects": 0,
+            "credentials": 0,
+            "providers": 0,
+            "keys": 0,
+            "has_auth_json": False,
+            "size_mb": 0.0,
+            "titles": [],
+        }
+
+    db_path = (oc_data_dir / OPENCODE_DB_NAME) if oc_data_dir else Path()
+    sessions, messages, projects, db_creds, titles = _query_opencode_counts(db_path) if data_exists else (0, 0, 0, 0, [])
+    providers, inline_keys, _ = _count_opencode_config_providers(cfg_dir)
+
+    auth_keys = 0
+    has_auth_json = False
+    if data_exists and oc_data_dir is not None and (oc_data_dir / "auth.json").exists():
+        has_auth_json = True
+        try:
+            ad = json.loads((oc_data_dir / "auth.json").read_text(encoding="utf-8"))
+            if isinstance(ad, dict):
+                auth_keys = len(ad)
+        except Exception:
+            pass
+
+    total_bytes = 0
+    for base_d in (cfg_dir, oc_data_dir):
+        if base_d is None or not base_d.exists():
+            continue
+        for root, dirs, files in os.walk(base_d):
+            dirs[:] = [d for d in dirs if d not in OPENCODE_SKIP_DIRS and not _is_link_or_junction(Path(root) / d)]
+            for fn in files:
+                fp = Path(root) / fn
+                if _is_link_or_junction(fp):
+                    continue
+                if fn.endswith((".db-wal", ".db-shm", ".db-journal")):
+                    continue
+                try:
+                    total_bytes += fp.stat().st_size
+                except OSError:
+                    pass
+
+    return {
+        "exists": True,
+        "path": str(oc_data_dir or ""),
+        "config_path": str(cfg_dir),
+        "sessions": sessions,
+        "messages": messages,
+        "projects": projects,
+        "credentials": db_creds,
+        "providers": providers,
+        "keys": db_creds + inline_keys + auth_keys,
+        "has_auth_json": has_auth_json,
+        "size_mb": round(total_bytes / (1024 * 1024), 2),
+        "titles": titles,
+    }
+
+
+def backup_opencode_state(
+    oc_data_dir: Path | None,
+    oc_config_dir: Path | None,
+    dst_root: Path | None = None,
+) -> Path:
+    ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    root = dst_root if dst_root is not None else (BACKUP_ROOT / ts / "opencode")
+    root.mkdir(parents=True, exist_ok=True)
+    if oc_config_dir and oc_config_dir.exists():
+        _copytree_filtered(oc_config_dir, root / "config", skip_dirs=OPENCODE_SKIP_DIRS, skip_links=True)
+    if oc_data_dir and oc_data_dir.exists():
+        db_src = oc_data_dir / OPENCODE_DB_NAME
+        if db_src.exists():
+            sqlite_online_backup(db_src, root / "data" / OPENCODE_DB_NAME)
+        auth_src = oc_data_dir / "auth.json"
+        if auth_src.exists():
+            (root / "data").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(auth_src, root / "data" / "auth.json")
+    return root
+
+
+def _pack_opencode_dir(
+    oc_data_dir: Path | None,
+    oc_config_dir: Path | None,
+    stage_oc: Path,
+    log: LogFn | None = None,
+) -> dict[str, object]:
+    """Pack OpenCode configs, model keys, credentials, auth.json, and opencode.db safely."""
+    cfg_dir = oc_config_dir or default_opencode_config_dir()
+    data_dir = oc_data_dir or default_opencode_data_dir()
+    state_dir = default_opencode_state_dir()
+    if not cfg_dir.exists() and not data_dir.exists():
+        return {"opencode_included": False, "oc_files": 0, "oc_sessions": 0, "oc_keys": 0}
+
+    if log:
+        log(f"正在在线备份 OpenCode 配置与会话：{cfg_dir} + {data_dir} ...")
+
+    oc_files = 0
+    if cfg_dir.exists():
+        oc_files += _copytree_filtered(
+            cfg_dir, stage_oc / "config", skip_dirs=OPENCODE_SKIP_DIRS, skip_links=True, follow_dir_links=False
+        )
+
+    sessions = 0
+    db_creds = 0
+    if data_dir.exists():
+        db_src = data_dir / OPENCODE_DB_NAME
+        if db_src.exists():
+            db_dst = stage_oc / "data" / OPENCODE_DB_NAME
+            sqlite_online_backup(db_src, db_dst)
+            sessions, _, _, db_creds, _ = _query_opencode_counts(db_dst)
+            oc_files += 1
+
+        for root, dirs, files in os.walk(data_dir):
+            rel_root = Path(root).relative_to(data_dir)
+            dirs[:] = [d for d in dirs if d not in OPENCODE_SKIP_DIRS and not _is_link_or_junction(Path(root) / d)]
+            for fn in files:
+                if fn == OPENCODE_DB_NAME or fn.endswith((".db-wal", ".db-shm", ".db-journal", ".sqlite-wal", ".sqlite-shm")):
+                    continue
+                fp = Path(root) / fn
+                if _is_link_or_junction(fp):
+                    continue
+                dst = stage_oc / "data" / rel_root / fn
+                if fp.suffix in (".db", ".sqlite"):
+                    sqlite_online_backup(fp, dst)
+                else:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(fp, dst)
+                oc_files += 1
+
+    if state_dir.exists():
+        for fname in ("model.json", "kv.json"):
+            sf = state_dir / fname
+            if sf.exists() and sf.is_file():
+                df = stage_oc / "state" / fname
+                df.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(sf, df)
+                oc_files += 1
+        tui_dir = state_dir / "latest" / "tui"
+        if tui_dir.exists():
+            oc_files += _copytree_filtered(tui_dir, stage_oc / "state" / "latest" / "tui", skip_dirs=OPENCODE_SKIP_DIRS)
+
+    _, inline_keys, env_refs = _count_opencode_config_providers(cfg_dir)
+    captured_env: dict[str, str] = {}
+    for var_name in sorted(set(env_refs) | set(OPENCODE_COMMON_ENV_VARS)):
+        val = os.environ.get(var_name, "").strip()
+        if val and (var_name in env_refs or var_name == "OPENCODE_API_KEY"):
+            captured_env[var_name] = val
+    if captured_env:
+        (stage_oc / "env_vars.json").write_text(json.dumps(captured_env, ensure_ascii=False, indent=2), encoding="utf-8")
+        oc_files += 1
+
+    total_keys = db_creds + inline_keys + (1 if (stage_oc / "data" / "auth.json").exists() else 0)
+    if log:
+        log(f"OpenCode 打包完成：{oc_files} 个文件（{sessions} 个会话，{total_keys} 组密钥/凭据）")
+    return {
+        "opencode_included": oc_files > 0,
+        "oc_files": oc_files,
+        "oc_sessions": sessions,
+        "oc_keys": total_keys,
+    }
+
+
+def _restore_opencode_dir(
+    src_oc: Path,
+    oc_data_dir: Path,
+    oc_config_dir: Path,
+    backup_dir: Path,
+    mirror: bool,
+    source_home: str,
+    target_home: str,
+    log: LogFn | None = None,
+) -> dict[str, object]:
+    """Restore _opencode/ configs, keys, auth.json, and opencode.db into target machine."""
+    res: dict[str, object] = {
+        "restored": False,
+        "data_dir": str(oc_data_dir),
+        "config_dir": str(oc_config_dir),
+        "sessions": 0,
+        "keys": 0,
+        "files": 0,
+        "env_var_names": [],
+    }
+    if not src_oc.exists():
+        return res
+
+    if oc_data_dir.exists() or oc_config_dir.exists():
+        backup_opencode_state(oc_data_dir, oc_config_dir, dst_root=backup_dir / "opencode")
+
+    oc_config_dir.mkdir(parents=True, exist_ok=True)
+    oc_data_dir.mkdir(parents=True, exist_ok=True)
+
+    src_cfg = src_oc / "config"
+    if src_cfg.exists():
+        for root, _, files in os.walk(src_cfg):
+            rel_root = Path(root).relative_to(src_cfg)
+            for fn in files:
+                sf = Path(root) / fn
+                df = oc_config_dir / rel_root / fn
+                if _has_link_inside(df, oc_config_dir):
+                    continue
+                df.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(sf, df)
+                res["files"] = int(res["files"]) + 1
+                if fn in ("opencode.json", "opencode.jsonc"):
+                    _rewrite_home_in_text_file(df, source_home, target_home)
+                if os.name != "nt" and fn in OPENCODE_SENSITIVE_FILES:
+                    try:
+                        os.chmod(df, 0o600)
+                    except OSError:
+                        pass
+
+    src_data = src_oc / "data"
+    if src_data.exists():
+        src_db = src_data / OPENCODE_DB_NAME
+        dst_db = oc_data_dir / OPENCODE_DB_NAME
+        if src_db.exists():
+            src_sess, _, _, src_creds, _ = _query_opencode_counts(src_db)
+            dst_sess, _, _, dst_creds, _ = _query_opencode_counts(dst_db)
+            if mirror or not dst_db.exists() or src_sess > 0 or src_creds > 0 or (dst_sess == 0 and dst_creds == 0):
+                for suffix in ("-wal", "-shm", "-journal"):
+                    side = dst_db.with_name(dst_db.name + suffix)
+                    if side.exists():
+                        side.unlink()
+                shutil.copy2(src_db, dst_db)
+                res["files"] = int(res["files"]) + 1
+            elif log:
+                log("[OpenCode] 源端 opencode.db 无会话与凭据而本机已有数据，已保留本机库（勾选「完全镜像覆盖」可强制替换）。")
+
+        for root, _, files in os.walk(src_data):
+            rel_root = Path(root).relative_to(src_data)
+            for fn in files:
+                if fn == OPENCODE_DB_NAME:
+                    continue
+                sf = Path(root) / fn
+                df = oc_data_dir / rel_root / fn
+                if _has_link_inside(df, oc_data_dir):
+                    continue
+                df.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(sf, df)
+                res["files"] = int(res["files"]) + 1
+                if os.name != "nt" and fn in OPENCODE_SENSITIVE_FILES:
+                    try:
+                        os.chmod(df, 0o600)
+                    except OSError:
+                        pass
+
+    src_state = src_oc / "state"
+    if src_state.exists():
+        target_state = default_opencode_state_dir()
+        _copytree_filtered(src_state, target_state, skip_dirs=OPENCODE_SKIP_DIRS, skip_links=True)
+
+    env_vars_file = src_oc / "env_vars.json"
+    if env_vars_file.exists():
+        try:
+            env_map = json.loads(env_vars_file.read_text(encoding="utf-8"))
+            if isinstance(env_map, dict) and env_map:
+                dotenv_path = oc_config_dir / ".env"
+                lines = [f"{k}={v}" for k, v in sorted(env_map.items()) if isinstance(k, str) and isinstance(v, str)]
+                dotenv_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                if os.name != "nt":
+                    try:
+                        os.chmod(dotenv_path, 0o600)
+                    except OSError:
+                        pass
+                res["env_var_names"] = sorted(env_map.keys())
+                res["files"] = int(res["files"]) + 1
+        except Exception:
+            pass
+
+    info = inspect_opencode_dir(oc_data_dir, oc_config_dir)
+    res["restored"] = True
+    res["sessions"] = int(info.get("sessions") or 0)
+    res["keys"] = int(info.get("keys") or 0)
+    if log:
+        log(
+            f"OpenCode 恢复完成：{res['sessions']} 个会话，{res['keys']} 组密钥/凭据，"
+            f"写入 {res['files']} 个文件 -> {oc_config_dir} / {oc_data_dir}"
+        )
+    return res
+
+
 def _linux_agy_daemon_unit() -> Path:
     return Path.home() / ".config" / "systemd" / "user" / "antigravity-cli-daemon.service"
 
@@ -2470,18 +2988,27 @@ def build_bundle(
     extras: dict[str, bool] | None = None,
     log: LogFn | None = None,
     t3_dir: Path | None = None,
+    oc_data_dir: Path | None = None,
+    oc_config_dir: Path | None = None,
 ) -> dict:
     extras = extras or {}
     include_agy = bool(extras.get("core_agy", True))
     if extras.get("t3", False) and t3_dir is None:
         t3_dir = default_t3_dir()
     include_t3 = bool(extras.get("t3", False)) and t3_dir is not None and t3_dir.exists()
+    include_oc = bool(extras.get("opencode", False))
+    if include_oc:
+        oc_data_dir = oc_data_dir or default_opencode_data_dir()
+        oc_config_dir = oc_config_dir or default_opencode_config_dir()
+        include_oc = oc_data_dir.exists() or oc_config_dir.exists()
     if log:
         targets = []
         if include_agy:
             targets.append(f"Antigravity({agy_dir})")
         if include_t3:
             targets.append(f"T3({t3_dir})")
+        if include_oc:
+            targets.append(f"OpenCode({oc_config_dir})")
         log(f"正在在线备份数据：{' + '.join(targets) if targets else '仅附加项'}...")
     file_count = 0
     titles: dict[str, str] = {}
@@ -2493,6 +3020,7 @@ def build_bundle(
     skipped_orphans = 0
     included_extras: list[str] = []
     t3_pack_meta: dict[str, object] = {"t3_included": False, "t3_files": 0, "t3_projects": 0, "t3_threads": 0}
+    oc_pack_meta: dict[str, object] = {"opencode_included": False, "oc_files": 0, "oc_sessions": 0, "oc_keys": 0}
 
     with tempfile.TemporaryDirectory(prefix="ai_sync_stage_") as tmp:
         stage = Path(tmp)
@@ -2553,6 +3081,11 @@ def build_bundle(
             t3_pack_meta = _pack_t3_dir(t3_dir, stage / "_t3", log=log)
             if t3_pack_meta.get("t3_included"):
                 included_extras.append("t3")
+
+        if include_oc:
+            oc_pack_meta = _pack_opencode_dir(oc_data_dir, oc_config_dir, stage / "_opencode", log=log)
+            if oc_pack_meta.get("opencode_included"):
+                included_extras.append("opencode")
 
         # Copy optional extras (rules, skills, agents_skills, mcp, plugins, env, ssh)
         extra_keys: list[str] = []
@@ -2621,6 +3154,9 @@ def build_bundle(
             "t3_included": bool(t3_pack_meta.get("t3_included")),
             "t3_projects_count": int(t3_pack_meta.get("t3_projects") or 0),
             "t3_threads_count": int(t3_pack_meta.get("t3_threads") or 0),
+            "opencode_included": bool(oc_pack_meta.get("opencode_included")),
+            "opencode_sessions_count": int(oc_pack_meta.get("oc_sessions") or 0),
+            "opencode_keys_count": int(oc_pack_meta.get("oc_keys") or 0),
             "pruned_summaries": pruned_summaries,
             "skipped_orphans": skipped_orphans,
             "included_extras": included_extras,
@@ -2652,9 +3188,10 @@ def build_bundle(
             extra = f"（已过滤已删除/孤儿索引 {pruned_summaries} 条，孤儿文件 {skipped_orphans} 处）"
         extra_note = f"，附加项：{','.join(included_extras)}" if included_extras else ""
         t3_note = f"，T3 线程 {manifest['t3_threads_count']} 个" if manifest["t3_included"] else ""
+        oc_note = f"，OpenCode 会话 {manifest['opencode_sessions_count']} / 密钥 {manifest['opencode_keys_count']}" if manifest["opencode_included"] else ""
         log(
             f"打包完成：{file_count} 个文件，{manifest['zip_size_mb']} MB"
-            f"（AGY 会话 {manifest['conversations_count']} 个，标题注解 {manifest['annotations_count']} 个{t3_note}{extra_note}）{extra}"
+            f"（AGY 会话 {manifest['conversations_count']} 个，标题注解 {manifest['annotations_count']} 个{t3_note}{oc_note}{extra_note}）{extra}"
         )
     return manifest
 
@@ -2746,6 +3283,8 @@ def apply_bundle(
     mirror: bool = False,
     log: LogFn | None = None,
     t3_dir: Path | None = None,
+    oc_data_dir: Path | None = None,
+    oc_config_dir: Path | None = None,
 ) -> dict:
     with zipfile.ZipFile(zip_path, "r") as zf_probe:
         names = zf_probe.namelist()
@@ -2754,6 +3293,7 @@ def apply_bundle(
         for n in names
     )
     has_t3 = any(n.startswith("_t3/") for n in names)
+    has_oc = any(n.startswith("_opencode/") for n in names)
 
     if has_agy:
         running = is_antigravity_running()
@@ -2770,8 +3310,17 @@ def apply_bundle(
                 f"检测到 T3 Code 正在运行（{', '.join(t3_running)}）。\n"
                 f"{hint}后再恢复 T3 数据（避免 SQLite WAL 写入冲突），或勾选「忽略运行中检查」。"
             )
+    if has_oc:
+        oc_running = is_opencode_running()
+        if oc_running and not force:
+            raise RuntimeError(
+                f"检测到 OpenCode 正在运行（{', '.join(oc_running)}）。\n"
+                "请先完全退出 OpenCode（含 opencode-cli serve）后再恢复数据，或勾选「忽略运行中检查」。"
+            )
 
     target_t3_dir = t3_dir or default_t3_dir()
+    target_oc_data_dir = oc_data_dir or default_opencode_data_dir()
+    target_oc_config_dir = oc_config_dir or default_opencode_config_dir()
     agy_dir.mkdir(parents=True, exist_ok=True)
     backup_dir = backup_local_state(agy_dir)
     if log:
@@ -2792,11 +3341,18 @@ def apply_bundle(
         "t3_threads": 0,
         "t3_files": 0,
         "t3_dir": str(target_t3_dir),
+        "oc_restored": False,
+        "oc_sessions": 0,
+        "oc_keys": 0,
+        "oc_files": 0,
+        "oc_config_dir": str(target_oc_config_dir),
+        "oc_data_dir": str(target_oc_data_dir),
         "checklist_path": "",
         "manual_logs": [],
         "manual_commands": [],
     }
     t3_restore_stats: dict[str, object] = {}
+    oc_restore_stats: dict[str, object] = {}
     with tempfile.TemporaryDirectory(prefix="ai_sync_pull_") as tmp:
         extract_dir = Path(tmp) / "extracted"
         with zipfile.ZipFile(zip_path, "r") as zf:
@@ -2830,7 +3386,7 @@ def apply_bundle(
                         stats["summary_updated"] = 0
             else:
                 for rel_str, info in infos.items():
-                    if rel_str in ("manifest.json", SUMMARIES_DB) or rel_str.startswith(("_extra/", "_t3/")) or info.is_dir():
+                    if rel_str in ("manifest.json", SUMMARIES_DB) or rel_str.startswith(("_extra/", "_t3/", "_opencode/")) or info.is_dir():
                         continue
                     src = extract_dir / rel_str
                     dst = agy_dir / rel_str
@@ -2894,6 +3450,23 @@ def apply_bundle(
                 stats["t3_projects"] = int(t3_restore_stats.get("projects") or 0)
                 stats["t3_threads"] = int(t3_restore_stats.get("threads") or 0)
                 stats["t3_files"] = int(t3_restore_stats.get("files") or 0)
+        if has_oc:
+            oc_restore_stats = _restore_opencode_dir(
+                extract_dir / "_opencode",
+                target_oc_data_dir,
+                target_oc_config_dir,
+                backup_dir=backup_dir,
+                mirror=mirror,
+                source_home=source_home,
+                target_home=target_home,
+                log=log,
+            )
+            if oc_restore_stats.get("restored"):
+                applied_extras.append("opencode")
+                stats["oc_restored"] = True
+                stats["oc_sessions"] = int(oc_restore_stats.get("sessions") or 0)
+                stats["oc_keys"] = int(oc_restore_stats.get("keys") or 0)
+                stats["oc_files"] = int(oc_restore_stats.get("files") or 0)
         plugin_names: list[str] = []
         skipped_links: set[str] = set()
         skipped_errors: list[str] = []
@@ -3038,10 +3611,11 @@ def apply_bundle(
         mode_lbl = "镜像覆盖" if mirror else "增量合并"
         extra_str = f"，附加项文件 {stats['extra_written']}" if stats["extra_written"] else ""
         t3_str = f"，T3 线程 {stats['t3_threads']}（{stats['t3_files']} 文件）" if stats["t3_restored"] else ""
+        oc_str = f"，OpenCode 会话 {stats['oc_sessions']} / 密钥 {stats['oc_keys']}（{stats['oc_files']} 文件）" if stats["oc_restored"] else ""
         prune_str = f"，精简移除 {stats['pruned_extras']} 项" if stats["pruned_extras"] else ""
         log(
             f"{mode_lbl}完成：AGY 会话库 {stats['conv_written']}，标题注解 {stats['ann_written']}，"
-            f"附件 {stats['brain_written']}，索引新增/总数 {stats.get('summary_inserted', 0)} / 更新 {stats.get('summary_updated', 0)}{t3_str}{extra_str}{prune_str}。"
+            f"附件 {stats['brain_written']}，索引新增/总数 {stats.get('summary_inserted', 0)} / 更新 {stats.get('summary_updated', 0)}{t3_str}{oc_str}{extra_str}{prune_str}。"
         )
     if applied_extras or missing_runtimes or missing_plugins or rewritten_mcp_files or daemon_dropin_updated:
         checklist_path, manual_logs, manual_commands = _write_migration_checklist(
@@ -3060,6 +3634,7 @@ def apply_bundle(
             present_runtimes=present_runtimes,
             missing_plugins=missing_plugins,
             t3_stats=t3_restore_stats,
+            oc_stats=oc_restore_stats,
         )
         stats["checklist_path"] = str(checklist_path)
         stats["manual_logs"] = manual_logs
@@ -3089,9 +3664,13 @@ class SyncShareServer:
         token: str = "",
         log: LogFn | None = None,
         t3_dir: Path | None = None,
+        oc_data_dir: Path | None = None,
+        oc_config_dir: Path | None = None,
     ):
         self.agy_dir = agy_dir
         self.t3_dir = t3_dir
+        self.oc_data_dir = oc_data_dir
+        self.oc_config_dir = oc_config_dir
         self.machine = machine
         self.port = port
         self.token = token.strip()
@@ -3132,6 +3711,10 @@ class SyncShareServer:
                     info["ips"] = get_local_ips()
                     info["port"] = parent.port
                     info["t3"] = inspect_t3_dir(parent.t3_dir)
+                    info["opencode"] = inspect_opencode_dir(
+                        parent.oc_data_dir or default_opencode_data_dir(),
+                        parent.oc_config_dir or default_opencode_config_dir(),
+                    )
                     body = json.dumps(info, ensure_ascii=False).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -3153,6 +3736,8 @@ class SyncShareServer:
                             extras=req_extras,
                             log=parent.log,
                             t3_dir=parent.t3_dir,
+                            oc_data_dir=parent.oc_data_dir,
+                            oc_config_dir=parent.oc_config_dir,
                         )
                         size = zp.stat().st_size
                         self.send_response(200)
@@ -3219,6 +3804,8 @@ def download_and_apply_from_peer(
     extras: dict[str, bool] | None = None,
     log: LogFn | None = None,
     t3_dir: Path | None = None,
+    oc_data_dir: Path | None = None,
+    oc_config_dir: Path | None = None,
 ) -> dict:
     base = normalize_peer_url(peer)
     extra_keys = [k for k, v in (extras or {}).items() if v]
@@ -3250,4 +3837,13 @@ def download_and_apply_from_peer(
                     log(f"下载完成：{mb} MB / {round(total / (1024 * 1024), 2)} MB")
                 else:
                     log(f"下载完成：{mb} MB")
-        return apply_bundle(zp, agy_dir, force=force, mirror=mirror, log=log, t3_dir=t3_dir)
+        return apply_bundle(
+            zp,
+            agy_dir,
+            force=force,
+            mirror=mirror,
+            log=log,
+            t3_dir=t3_dir,
+            oc_data_dir=oc_data_dir,
+            oc_config_dir=oc_config_dir,
+        )

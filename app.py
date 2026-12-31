@@ -36,8 +36,8 @@ class AiSyncApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("Ai Sync")
-        self.root.geometry("900x730")
-        self.root.minsize(820, 620)
+        self.root.geometry("920x780")
+        self.root.minsize(840, 660)
 
         self.cfg = core.load_config()
         self.log_queue: queue.Queue[str] = queue.Queue()
@@ -45,8 +45,9 @@ class AiSyncApp:
 
         self.var_agy_dir = tk.StringVar()
         self.var_t3_dir = tk.StringVar()
+        self.var_oc_dir = tk.StringVar()
         self.var_machine = tk.StringVar(value=self.cfg.get("machine") or core.default_machine_name())
-        self.var_local_stats = tk.StringVar(value="正在检测本机 Antigravity 与 T3 Code 目录...")
+        self.var_local_stats = tk.StringVar(value="正在检测本机 Antigravity / T3 Code / OpenCode 目录...")
         self.var_ip_hint = tk.StringVar(value="")
 
         self.var_port = tk.StringVar(value=str(self.cfg.get("port") or core.DEFAULT_PORT))
@@ -59,6 +60,7 @@ class AiSyncApp:
         self.var_mirror = tk.BooleanVar(value=False)
         self.var_core_agy = tk.BooleanVar(value=bool(self.cfg.get("core_agy", True)))
         self.var_ext_t3 = tk.BooleanVar(value=bool(self.cfg.get("ext_t3", True)))
+        self.var_ext_opencode = tk.BooleanVar(value=bool(self.cfg.get("ext_opencode", True)))
         self.var_ext_rules = tk.BooleanVar(value=bool(self.cfg.get("ext_rules", False)))
         self.var_ext_skills = tk.BooleanVar(value=bool(self.cfg.get("ext_skills", False)))
         self.var_ext_agents_skills = tk.BooleanVar(value=bool(self.cfg.get("ext_agents_skills", False)))
@@ -104,6 +106,16 @@ class AiSyncApp:
         ttk.Button(row_t3, text="自动搜索", command=self._auto_detect_local).pack(side="left", padx=2)
         ttk.Button(row_t3, text="浏览...", command=self._browse_t3_dir).pack(side="left", padx=2)
         ttk.Button(row_t3, text="打开目录", command=self._open_t3_dir).pack(side="left", padx=2)
+
+        row_oc = ttk.Frame(lf_local)
+        row_oc.pack(fill="x", pady=(5, 0))
+        ttk.Label(row_oc, text="OpenCode：", width=11).pack(side="left")
+        self.cb_oc_dir = ttk.Combobox(row_oc, textvariable=self.var_oc_dir)
+        self.cb_oc_dir.pack(side="left", fill="x", expand=True, padx=6)
+        self.cb_oc_dir.bind("<<ComboboxSelected>>", lambda _e: self._refresh_local_stats())
+        ttk.Button(row_oc, text="自动搜索", command=self._auto_detect_local).pack(side="left", padx=2)
+        ttk.Button(row_oc, text="浏览...", command=self._browse_oc_dir).pack(side="left", padx=2)
+        ttk.Button(row_oc, text="打开配置", command=self._open_oc_config_dir).pack(side="left", padx=2)
 
         row2 = ttk.Frame(lf_local)
         row2.pack(fill="x", pady=(6, 0))
@@ -170,10 +182,11 @@ class AiSyncApp:
         r_ext = ttk.Frame(f_pkg)
         r_ext.pack(fill="x", pady=(6, 0))
         ttk.Label(r_ext, text="核心与规则：").pack(side="left")
-        ttk.Checkbutton(r_ext, text="Antigravity 会话", variable=self.var_core_agy).pack(side="left", padx=(2, 8))
-        ttk.Checkbutton(r_ext, text="T3 Code 数据 (.t3)", variable=self.var_ext_t3).pack(side="left", padx=(2, 8))
-        ttk.Checkbutton(r_ext, text="全局规则 (GEMINI.md)", variable=self.var_ext_rules).pack(side="left", padx=(2, 8))
-        ttk.Checkbutton(r_ext, text="MCP 配置", variable=self.var_ext_mcp).pack(side="left", padx=(2, 8))
+        ttk.Checkbutton(r_ext, text="Antigravity 会话", variable=self.var_core_agy).pack(side="left", padx=(2, 6))
+        ttk.Checkbutton(r_ext, text="T3 Code (.t3)", variable=self.var_ext_t3).pack(side="left", padx=(2, 6))
+        ttk.Checkbutton(r_ext, text="OpenCode (含模型Key)", variable=self.var_ext_opencode).pack(side="left", padx=(2, 6))
+        ttk.Checkbutton(r_ext, text="全局规则 (GEMINI.md)", variable=self.var_ext_rules).pack(side="left", padx=(2, 6))
+        ttk.Checkbutton(r_ext, text="MCP 配置", variable=self.var_ext_mcp).pack(side="left", padx=(2, 6))
         ttk.Button(r_ext, text="全选", command=self._toggle_all_extras).pack(side="right")
 
         r_ext2 = ttk.Frame(f_pkg)
@@ -211,6 +224,7 @@ class AiSyncApp:
         return {
             "core_agy": self.var_core_agy.get(),
             "t3": self.var_ext_t3.get(),
+            "opencode": self.var_ext_opencode.get(),
             "rules": self.var_ext_rules.get(),
             "skills": self.var_ext_skills.get(),
             "agents_skills": self.var_ext_agents_skills.get(),
@@ -225,6 +239,7 @@ class AiSyncApp:
         val = not all_on
         self.var_core_agy.set(val)
         self.var_ext_t3.set(val)
+        self.var_ext_opencode.set(val)
         self.var_ext_rules.set(val)
         self.var_ext_skills.set(val)
         self.var_ext_agents_skills.set(val)
@@ -242,8 +257,10 @@ class AiSyncApp:
                 "peer_ip": self.var_peer_ip.get().strip(),
                 "agy_dir": self.var_agy_dir.get().strip(),
                 "t3_dir": self.var_t3_dir.get().strip(),
+                "oc_dir": self.var_oc_dir.get().strip(),
                 "core_agy": self.var_core_agy.get(),
                 "ext_t3": self.var_ext_t3.get(),
+                "ext_opencode": self.var_ext_opencode.get(),
                 "ext_rules": self.var_ext_rules.get(),
                 "ext_skills": self.var_ext_skills.get(),
                 "ext_agents_skills": self.var_ext_agents_skills.get(),
@@ -274,6 +291,10 @@ class AiSyncApp:
         raw = self.var_t3_dir.get().strip()
         return Path(raw).expanduser() if raw else core.default_t3_dir()
 
+    def _get_oc_data_dir(self) -> Path:
+        raw = self.var_oc_dir.get().strip()
+        return Path(raw).expanduser() if raw else core.default_opencode_data_dir()
+
     def _auto_detect_local(self) -> None:
         dirs = core.detect_antigravity_dirs()
         str_dirs = [str(d) for d in dirs] or [str(core.default_antigravity_dir())]
@@ -293,6 +314,15 @@ class AiSyncApp:
         else:
             self.var_t3_dir.set(str_t3_dirs[0])
 
+        oc_dirs = core.detect_opencode_data_dirs()
+        str_oc_dirs = [str(d) for d in oc_dirs] or [str(core.default_opencode_data_dir())]
+        self.cb_oc_dir["values"] = str_oc_dirs
+        saved_oc = self.cfg.get("oc_dir")
+        if saved_oc and saved_oc in str_oc_dirs:
+            self.var_oc_dir.set(saved_oc)
+        else:
+            self.var_oc_dir.set(str_oc_dirs[0])
+
         self._refresh_local_stats()
         self._refresh_agy_status()
 
@@ -303,7 +333,10 @@ class AiSyncApp:
         if ips["lan"]:
             parts.append("LAN: " + ", ".join(ips["lan"][:2]))
         self.var_ip_hint.set(" | ".join(parts) if parts else "未检测到 Tailscale/LAN IP")
-        self.log(f"自动探测：{len(dirs)} 个 Antigravity 目录，{len(t3_dirs)} 个 T3 目录；{self.var_ip_hint.get()}")
+        self.log(
+            f"自动探测：{len(dirs)} 个 Antigravity 目录，{len(t3_dirs)} 个 T3 目录，{len(oc_dirs)} 个 OpenCode 目录；"
+            f"{self.var_ip_hint.get()}"
+        )
 
     def _browse_dir(self) -> None:
         chosen = filedialog.askdirectory(title="选择 Antigravity 数据目录")
@@ -318,6 +351,12 @@ class AiSyncApp:
             self.var_t3_dir.set(chosen)
             self._refresh_local_stats()
         self._refresh_agy_status()
+
+    def _browse_oc_dir(self) -> None:
+        chosen = filedialog.askdirectory(title="选择 OpenCode 数据目录（如 ~/.local/share/opencode）")
+        if chosen:
+            self.var_oc_dir.set(chosen)
+            self._refresh_local_stats()
 
     def _refresh_local_stats(self) -> None:
         parts = []
@@ -337,6 +376,15 @@ class AiSyncApp:
                 )
             else:
                 parts.append(f"T3: 未初始化（将恢复到 {t3p}）")
+        ocp = self.var_oc_dir.get().strip()
+        if ocp:
+            oc_info = core.inspect_opencode_dir(Path(ocp).expanduser(), core.default_opencode_config_dir())
+            if oc_info["exists"]:
+                parts.append(
+                    f"OpenCode: {oc_info['sessions']} 会话 / {oc_info['keys']} 密钥 / {oc_info['size_mb']} MB"
+                )
+            else:
+                parts.append("OpenCode: 未初始化")
         self.var_local_stats.set("  |  ".join(parts) if parts else "未找到数据目录")
 
     def _copy_local_ip(self) -> None:
@@ -358,6 +406,15 @@ class AiSyncApp:
         p = self.var_t3_dir.get().strip()
         if p and Path(p).expanduser().exists():
             open_in_file_manager(Path(p).expanduser())
+
+    def _open_oc_config_dir(self) -> None:
+        cfg_d = core.default_opencode_config_dir()
+        if cfg_d.exists():
+            open_in_file_manager(cfg_d)
+        else:
+            p = self._get_oc_data_dir()
+            if p.exists():
+                open_in_file_manager(p)
 
     def _open_backups(self) -> None:
         core.BACKUP_ROOT.mkdir(parents=True, exist_ok=True)
@@ -486,6 +543,8 @@ class AiSyncApp:
                 token=self.var_token.get(),
                 log=self.log,
                 t3_dir=t3_dir,
+                oc_data_dir=self._get_oc_data_dir(),
+                oc_config_dir=core.default_opencode_config_dir(),
             )
             self.server.start()
             self.btn_srv.configure(text="停止共享服务")
@@ -520,15 +579,22 @@ class AiSyncApp:
                 if t3.get("exists")
                 else ""
             )
+            oc = info.get("opencode") or {}
+            oc_part = (
+                f"  |  OpenCode：{oc.get('sessions', 0)} 会话/{oc.get('keys', 0)} 密钥 ({oc.get('size_mb', 0)} MB)"
+                if oc.get("exists")
+                else ""
+            )
             text = (
                 f"已连接：{info.get('machine', '?')}  |  AGY：{info.get('conversations', 0)} 会话/"
-                f"{info.get('annotations', 0)} 注解 ({info.get('size_mb', 0)} MB){t3_part}\n"
+                f"{info.get('annotations', 0)} 注解 ({info.get('size_mb', 0)} MB){t3_part}{oc_part}\n"
                 f"示例标题：{titles or '（无）'}"
             )
             self.root.after(0, lambda: self.var_peer_summary.set(text))
             self.log(
                 f"对方 {info.get('machine')} 在线：AGY {info.get('conversations')} 会话 ({info.get('size_mb')} MB)"
                 + (f"，T3 {t3.get('threads', 0)} 线程 ({t3.get('size_mb', 0)} MB)" if t3.get("exists") else "")
+                + (f"，OpenCode {oc.get('sessions', 0)} 会话/{oc.get('keys', 0)} 密钥" if oc.get("exists") else "")
             )
 
         self._run_bg(task)
@@ -537,6 +603,8 @@ class AiSyncApp:
         lines = [headline]
         if stats.get("t3_restored"):
             lines.append(f"• 已恢复 T3 Code：{stats.get('t3_projects', 0)} 个项目，{stats.get('t3_threads', 0)} 个线程（{stats.get('t3_dir', '')}）")
+        if stats.get("oc_restored"):
+            lines.append(f"• 已恢复 OpenCode：{stats.get('oc_sessions', 0)} 个会话，{stats.get('oc_keys', 0)} 组模型密钥/凭据（{stats.get('oc_config_dir', '')}）")
         if stats.get("plugin_enabled_updated"):
             lines.append(f"• 已同步插件启用/停用状态：{stats['plugin_enabled_updated']} 项")
         if stats.get("pruned_extras"):
@@ -582,6 +650,8 @@ class AiSyncApp:
         summary_lines = [headline]
         if stats.get("t3_restored"):
             summary_lines.append(f"• 已恢复 T3 Code：{stats.get('t3_projects', 0)} 个项目，{stats.get('t3_threads', 0)} 个线程（{stats.get('t3_dir', '')}）")
+        if stats.get("oc_restored"):
+            summary_lines.append(f"• 已恢复 OpenCode：{stats.get('oc_sessions', 0)} 个会话，{stats.get('oc_keys', 0)} 组模型密钥/凭据（{stats.get('oc_config_dir', '')}）")
         if stats.get("plugin_enabled_updated"):
             summary_lines.append(f"• 已同步插件启用/停用状态：{stats['plugin_enabled_updated']} 项")
         if stats.get("pruned_extras"):
@@ -702,6 +772,7 @@ class AiSyncApp:
             return
         agy_dir = self._get_agy_dir(allow_missing=True)
         t3_dir = self._get_t3_dir()
+        oc_data_dir = self._get_oc_data_dir()
         if not self._confirm_mirror_if_needed():
             return
         self._persist_cfg()
@@ -711,7 +782,16 @@ class AiSyncApp:
 
         def task() -> None:
             stats = core.download_and_apply_from_peer(
-                peer, agy_dir, token=self.var_token.get(), force=force, mirror=mirror, extras=extras, log=self.log, t3_dir=t3_dir
+                peer,
+                agy_dir,
+                token=self.var_token.get(),
+                force=force,
+                mirror=mirror,
+                extras=extras,
+                log=self.log,
+                t3_dir=t3_dir,
+                oc_data_dir=oc_data_dir,
+                oc_config_dir=core.default_opencode_config_dir(),
             )
             self.root.after(0, self._refresh_local_stats)
             self.root.after(
@@ -724,11 +804,18 @@ class AiSyncApp:
     def _export_zip_bundle(self) -> None:
         agy_dir = self._get_agy_dir(allow_missing=True)
         t3_dir = self._get_t3_dir()
+        oc_data_dir = self._get_oc_data_dir()
+        oc_config_dir = core.default_opencode_config_dir()
         extras = self._get_extras()
         if not any(extras.values()):
             messagebox.showinfo("提示", "请至少勾选一项要导出的数据。")
             return
-        if extras.get("core_agy") and not agy_dir.exists() and not (extras.get("t3") and t3_dir.exists()):
+        if (
+            extras.get("core_agy")
+            and not agy_dir.exists()
+            and not (extras.get("t3") and t3_dir.exists())
+            and not (extras.get("opencode") and (oc_data_dir.exists() or oc_config_dir.exists()))
+        ):
             messagebox.showerror("目录错误", f"数据目录不存在：{agy_dir}")
             return
         machine = self.var_machine.get().strip() or socket.gethostname()
@@ -745,7 +832,16 @@ class AiSyncApp:
         self._persist_cfg()
 
         def task() -> None:
-            manifest = core.build_bundle(agy_dir, dest_path, machine, extras=extras, log=self.log, t3_dir=t3_dir)
+            manifest = core.build_bundle(
+                agy_dir,
+                dest_path,
+                machine,
+                extras=extras,
+                log=self.log,
+                t3_dir=t3_dir,
+                oc_data_dir=oc_data_dir,
+                oc_config_dir=oc_config_dir,
+            )
             self.root.after(
                 0,
                 lambda: messagebox.showinfo(
@@ -762,6 +858,7 @@ class AiSyncApp:
     def _import_zip_bundle(self) -> None:
         agy_dir = self._get_agy_dir(allow_missing=True)
         t3_dir = self._get_t3_dir()
+        oc_data_dir = self._get_oc_data_dir()
         src = filedialog.askopenfilename(
             title="选择 Ai Sync 数据包 (.zip)",
             filetypes=[("ZIP 数据包", "*.zip"), ("所有文件", "*.*")],
@@ -776,7 +873,16 @@ class AiSyncApp:
         src_path = Path(src)
 
         def task() -> None:
-            stats = core.apply_bundle(src_path, agy_dir, force=force, mirror=mirror, log=self.log, t3_dir=t3_dir)
+            stats = core.apply_bundle(
+                src_path,
+                agy_dir,
+                force=force,
+                mirror=mirror,
+                log=self.log,
+                t3_dir=t3_dir,
+                oc_data_dir=oc_data_dir,
+                oc_config_dir=core.default_opencode_config_dir(),
+            )
             self.root.after(0, self._refresh_local_stats)
             self.root.after(
                 0, lambda s=stats, n=src_path.name: self._show_sync_done_dialog(f"已导入并恢复 {n}！", s)

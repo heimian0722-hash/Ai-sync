@@ -7,6 +7,7 @@
 ### 核心会话与状态
 - **Antigravity**：`conversations/*.db`（SQLite WAL 在线热备份）、`brain/`、`annotations/*.pbtxt`（标题 / 置顶 / 分组）、`chapter_titles/`、`media_cas/`、`conversation_summaries.db`（行级增量合并或镜像覆盖，打包自动过滤已删除/孤儿会话）
 - **T3 Code (`~/.t3`)**：`userdata/statev2.sqlite`（SQLite WAL 在线热备份）、`userdata/settings.json`、`keybindings.json`、`service.env`、`userdata/attachments/`、`userdata/providers/`、`userdata/themes/`、`userdata/secrets/`（自动跳过 `runtime/`、`tools/`、`caches/`、`logs/` 等跨平台二进制与日志膨胀）
+- **OpenCode (`~/.config/opencode` + `~/.local/share/opencode`)**：`opencode.json` / `opencode.jsonc`（含自定义 `providers`、`apiKey`、禁用模型列表与 `skills` 路径）、`service.json`、`opencode.db`（SQLite WAL 在线热备份：会话、`credential`、`account`、`env_secret`、`project`）、`auth.json`、`imported-skills/`、状态文件 `model.json`/`kv.json`，以及 `{env:*}` 引用的模型环境变量密钥（自动跳过 `log/`、`repos/`、`bin/`、`shell/`）
 
 ### 可选换机部署项
 - 全局规则：`~/.gemini/GEMINI.md`、`~/.gemini/config/rules/`
@@ -18,11 +19,11 @@
 
 ## 跨平台目录说明
 
-| 平台 / 工具 | Antigravity 默认目录 | T3 Code 默认目录 |
-| :--- | :--- | :--- |
-| Windows | `%USERPROFILE%\.gemini\antigravity` | `%USERPROFILE%\.t3` |
-| macOS | `~/.gemini/antigravity` 或 `~/.gemini/antigravity-cli` | `~/.t3` |
-| Linux (x86_64 / ARM64) | `~/.gemini/antigravity-cli` 或 `~/.gemini/antigravity` | `~/.t3`（支持 `T3CODE_HOME`） |
+| 平台 / 工具 | Antigravity 默认目录 | T3 Code 默认目录 | OpenCode 默认目录 |
+| :--- | :--- | :--- | :--- |
+| Windows | `%USERPROFILE%\.gemini\antigravity` | `%USERPROFILE%\.t3` | `%USERPROFILE%\.config\opencode` / `.local\share\opencode` |
+| macOS | `~/.gemini/antigravity` 或 `~/.gemini/antigravity-cli` | `~/.t3` | `~/.config/opencode` / `~/.local/share/opencode` |
+| Linux (x86_64 / ARM64) | `~/.gemini/antigravity-cli` 或 `~/.gemini/antigravity` | `~/.t3`（支持 `T3CODE_HOME`） | `~/.config/opencode` / `~/.local/share/opencode` |
 
 ## 打包构建
 

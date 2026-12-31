@@ -114,6 +114,52 @@ def _make_t3_dir(base: Path, src_home: str = r"C:\Users\Demo") -> Path:
     return base
 
 
+def _make_opencode_dirs(root: Path, src_home: str = "/home/olduser") -> tuple[Path, Path]:
+    cfg_dir = root / ".config" / "opencode"
+    data_dir = root / ".local" / "share" / "opencode"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    # Bloated runtime/log dirs that must be excluded
+    (data_dir / "log").mkdir(exist_ok=True)
+    (data_dir / "log" / "opencode.log").write_text("huge log\n", encoding="utf-8")
+    (data_dir / "repos" / "demo").mkdir(parents=True, exist_ok=True)
+
+    cfg = {
+        "providers": {
+            "sub2api": {
+                "name": "ChatGPT",
+                "settings": {"baseURL": "https://sub.2api.net/v1", "apiKey": "sk-test-inline-key-123"},
+                "models": {"gpt-6.3-astra": {"name": "GPT-6.3 Astra"}},
+            },
+            "custom": {
+                "settings": {"apiKey": "{env:SUB2API_API_KEY}"},
+            },
+        },
+        "skills": [f"{src_home}/.agents/skills"],
+    }
+    (cfg_dir / "opencode.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    (cfg_dir / "service.json").write_text('{"password":"pw"}\n', encoding="utf-8")
+    (data_dir / "auth.json").write_text('{"openai":{"key":"sk-auth-json"}}\n', encoding="utf-8")
+
+    db_path = data_dir / "opencode.db"
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("CREATE TABLE project (id TEXT PRIMARY KEY)")
+        con.execute("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT, time_updated INTEGER)")
+        con.execute("CREATE TABLE session_message (id TEXT PRIMARY KEY, content TEXT)")
+        con.execute("CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, label TEXT, value TEXT, active INTEGER)")
+        con.execute("INSERT INTO project VALUES ('proj1')")
+        con.execute("INSERT INTO session_v2 VALUES ('ses1', 'OpenCode Test Session', 100)")
+        con.execute("INSERT INTO session_message VALUES ('msg1', 'hello opencode')")
+        con.execute("INSERT INTO credential VALUES ('c1', 'google', 'Gemini API key', 'AIzaFakeSecretForUnitTest', 1)")
+        con.commit()
+    finally:
+        con.close()
+    return data_dir, cfg_dir
+
+
 class AiSyncTests(unittest.TestCase):
     def test_detect_and_inspect_t3_excludes_runtime_bloat(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -286,6 +332,110 @@ class AiSyncTests(unittest.TestCase):
                 cmds = [c.args[0] for c in mrun.call_args_list]
                 self.assertIn(["systemctl", "--user", "stop", "antigravity-cli-daemon.service"], cmds)
                 self.assertIn(["systemctl", "--user", "start", "antigravity-cli-daemon.service"], cmds)
+
+    def test_detect_inspect_pack_and_restore_opencode_with_keys_and_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_home = str(root / "oldhome")
+            src_oc_data, src_oc_cfg = _make_opencode_dirs(root / "oldhome", src_home=src_home)
+            src_agy = _make_agy_dir(root / "src_agy")
+            dst_agy = root / "dst_agy"
+            dst_oc_data = root / "newhome" / ".local" / "share" / "opencode"
+            dst_oc_cfg = root / "newhome" / ".config" / "opencode"
+            zip_path = root / "oc-bundle.zip"
+
+            with mock.patch.dict(os.environ, {"SUB2API_API_KEY": "sk-env-secret-999"}):
+                with mock.patch.object(core, "BACKUP_ROOT", root / "backups"):
+                    info = core.inspect_opencode_dir(src_oc_data, src_oc_cfg)
+                    self.assertTrue(info["exists"])
+                    self.assertEqual(info["sessions"], 1)
+                    self.assertEqual(info["providers"], 2)
+                    self.assertEqual(info["keys"], 4)  # 1 db cred + 2 inline/placeholder + 1 auth.json
+
+                    manifest = core.build_bundle(
+                        src_agy,
+                        zip_path,
+                        machine="ARM-Node",
+                        extras={"core_agy": False, "t3": False, "opencode": True},
+                        oc_data_dir=src_oc_data,
+                        oc_config_dir=src_oc_cfg,
+                    )
+                    self.assertTrue(manifest["opencode_included"])
+                    self.assertEqual(manifest["opencode_sessions_count"], 1)
+
+                    with zipfile.ZipFile(zip_path, "r") as zf:
+                        names = set(zf.namelist())
+                    self.assertIn("_opencode/config/opencode.json", names)
+                    self.assertIn("_opencode/data/opencode.db", names)
+                    self.assertIn("_opencode/data/auth.json", names)
+                    self.assertIn("_opencode/env_vars.json", names)
+                    self.assertFalse(any("_opencode/data/log/" in n for n in names))
+                    self.assertFalse(any("_opencode/data/repos/" in n for n in names))
+
+                    stats = core.apply_bundle(
+                        zip_path,
+                        dst_agy,
+                        force=True,
+                        oc_data_dir=dst_oc_data,
+                        oc_config_dir=dst_oc_cfg,
+                    )
+            self.assertTrue(stats["oc_restored"])
+            self.assertEqual(stats["oc_sessions"], 1)
+            self.assertTrue((dst_oc_cfg / ".env").exists())
+            self.assertIn("SUB2API_API_KEY=sk-env-secret-999", (dst_oc_cfg / ".env").read_text(encoding="utf-8"))
+            restored_cfg = json.loads((dst_oc_cfg / "opencode.json").read_text(encoding="utf-8"))
+            self.assertEqual(restored_cfg["providers"]["sub2api"]["settings"]["apiKey"], "sk-test-inline-key-123")
+            self.assertTrue((dst_oc_data / "auth.json").exists())
+
+            with contextlib.closing(sqlite3.connect(dst_oc_data / "opencode.db")) as con:
+                row = con.execute("SELECT label, value FROM credential WHERE id='c1'").fetchone()
+            self.assertEqual(row, ("Gemini API key", "AIzaFakeSecretForUnitTest"))
+
+    def test_lan_share_server_transfers_opencode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_agy = _make_agy_dir(root / "srv_agy")
+            src_oc_data, src_oc_cfg = _make_opencode_dirs(root / "srv_home")
+            dst_agy = root / "cli_agy"
+            dst_oc_data = root / "cli_home" / ".local" / "share" / "opencode"
+            dst_oc_cfg = root / "cli_home" / ".config" / "opencode"
+
+            srv = core.SyncShareServer(
+                src_agy,
+                machine="ARM-Node",
+                port=0,
+                token="ocsec",
+                oc_data_dir=src_oc_data,
+                oc_config_dir=src_oc_cfg,
+            )
+            import socket
+            with contextlib.closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
+                s.bind(("127.0.0.1", 0))
+                srv.port = s.getsockname()[1]
+
+            with mock.patch.object(core, "BACKUP_ROOT", root / "backups"):
+                srv.start()
+                try:
+                    info = core.fetch_peer_info(f"127.0.0.1:{srv.port}", token="ocsec")
+                    self.assertTrue(info["opencode"]["exists"])
+                    self.assertEqual(info["opencode"]["sessions"], 1)
+                    self.assertEqual(info["opencode"]["providers"], 2)
+
+                    stats = core.download_and_apply_from_peer(
+                        f"127.0.0.1:{srv.port}",
+                        dst_agy,
+                        token="ocsec",
+                        force=True,
+                        extras={"core_agy": False, "t3": False, "opencode": True},
+                        oc_data_dir=dst_oc_data,
+                        oc_config_dir=dst_oc_cfg,
+                    )
+                    self.assertTrue(stats["oc_restored"])
+                    self.assertEqual(stats["oc_sessions"], 1)
+                    self.assertTrue((dst_oc_cfg / "opencode.json").exists())
+                    self.assertTrue((dst_oc_data / "opencode.db").exists())
+                finally:
+                    srv.stop()
 
 
 if __name__ == "__main__":
