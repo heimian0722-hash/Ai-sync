@@ -29,6 +29,7 @@ fi
   --clean \
   --onefile \
   --windowed \
+  --add-data "$ROOT/assets/ai-sync.png:assets" \
   --name "AiSync" \
   "$ROOT/app.py"
 
@@ -52,7 +53,7 @@ if command -v dpkg-deb >/dev/null 2>&1; then
       ;;
   esac
 
-  PKG_VER="${AISYNC_VERSION:-1.0.2}"
+  PKG_VER="${AISYNC_VERSION:-1.0.4}"
   PKG_VER="${PKG_VER#v}"
   STAGE="$ROOT/dist/deb_stage"
   DEB_OUT="$ROOT/dist/AiSync-linux-${ASSET_ARCH}.deb"
@@ -82,7 +83,10 @@ StartupNotify=true
 EOF
   chmod 0644 "$STAGE/usr/share/applications/ai-sync.desktop"
 
-  cat > "$STAGE/usr/share/icons/hicolor/scalable/apps/ai-sync.svg" <<'EOF'
+  if [ -f "$ROOT/assets/ai-sync.svg" ]; then
+    cp "$ROOT/assets/ai-sync.svg" "$STAGE/usr/share/icons/hicolor/scalable/apps/ai-sync.svg"
+  else
+    cat > "$STAGE/usr/share/icons/hicolor/scalable/apps/ai-sync.svg" <<'EOF'
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
   <defs>
     <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
@@ -94,6 +98,7 @@ EOF
   <path d="M40 48a28 28 0 0 1 45-10l6-6v22H69l9-9a18 18 0 0 0-29 7l-9-4zm48 32a28 28 0 0 1-45 10l-6 6V74h22l-9 9a18 18 0 0 0 29-7l9 4z" fill="#ffffff"/>
 </svg>
 EOF
+  fi
   chmod 0644 "$STAGE/usr/share/icons/hicolor/scalable/apps/ai-sync.svg"
 
   INSTALLED_KB="$(du -sk "$STAGE/opt" | awk '{print $1}')"

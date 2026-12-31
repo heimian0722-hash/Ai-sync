@@ -532,6 +532,111 @@ class AiSyncTests(unittest.TestCase):
             self.assertFalse((dst_t3 / "userdata" / "statev2.sqlite").exists())
             self.assertTrue((dst_oc_cfg / "opencode.json").exists())
 
+    def test_t3_only_sync_includes_codex_config_auth_and_skills(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_home = root / "src_home"
+            dst_home = root / "dst_home"
+            src_t3 = _make_t3_dir(src_home / ".t3", src_home=str(src_home))
+            src_codex = src_home / ".codex"
+            (src_codex / "skills" / "custom-skill").mkdir(parents=True)
+            (src_codex / "config.toml").write_text(
+                f'model_provider = "custom"\nmodel = "gpt-6.3-astra"\nnotes_dir = "{src_home}/notes"\n',
+                encoding="utf-8",
+            )
+            (src_codex / "auth.json").write_text('{"OPENAI_API_KEY": "sk-codex-test"}\n', encoding="utf-8")
+            (src_codex / "skills" / "custom-skill" / "SKILL.md").write_text("# T3 Custom Skill\n", encoding="utf-8")
+
+            zip_path = root / "t3_only.zip"
+            dst_agy = dst_home / ".gemini" / "antigravity"
+            dst_t3 = dst_home / ".t3"
+            dst_codex = dst_home / ".codex"
+
+            with mock.patch.object(core, "BACKUP_ROOT", root / "backups"), \
+                 mock.patch.object(core, "is_t3_running", return_value=[]):
+                with mock.patch("pathlib.Path.home", return_value=src_home):
+                    core.build_bundle(
+                        src_home / ".gemini" / "antigravity",
+                        zip_path,
+                        machine="T3Src",
+                        extras={"core_agy": False, "t3": True, "opencode": False},
+                        t3_dir=src_t3,
+                        codex_dir=src_codex,
+                    )
+                with mock.patch("pathlib.Path.home", return_value=dst_home):
+                    stats = core.apply_bundle(
+                        zip_path,
+                        dst_agy,
+                        force=False,
+                        t3_dir=dst_t3,
+                        selected_items={"core_agy": False, "t3": True, "opencode": False},
+                        codex_dir=dst_codex,
+                    )
+
+            self.assertTrue(stats["t3_restored"])
+            self.assertFalse(stats["oc_restored"])
+            self.assertFalse((dst_agy / "conversations").exists())
+            self.assertTrue((dst_t3 / "service.env").exists())
+            self.assertTrue((dst_t3 / "userdata" / "settings.json").exists())
+            self.assertIn(str(dst_home), (dst_codex / "config.toml").read_text(encoding="utf-8"))
+            self.assertIn("sk-codex-test", (dst_codex / "auth.json").read_text(encoding="utf-8"))
+            self.assertEqual((dst_codex / "skills" / "custom-skill" / "SKILL.md").read_text(encoding="utf-8"), "# T3 Custom Skill\n")
+
+    def test_opencode_only_sync_includes_state_and_codex_skills_without_codex_auth(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_home = root / "src_home"
+            dst_home = root / "dst_home"
+            src_oc_data, src_oc_cfg = _make_opencode_dirs(src_home)
+            src_oc_state = src_home / ".local" / "state" / "opencode"
+            src_oc_state.mkdir(parents=True)
+            (src_oc_state / "prompt-history.jsonl").write_text('{"input":"hello"}\n', encoding="utf-8")
+
+            src_codex = src_home / ".codex"
+            (src_codex / "skills" / ".system" / "helper").mkdir(parents=True)
+            (src_codex / "skills" / ".system" / "helper" / "SKILL.md").write_text("# OC Sys Skill\n", encoding="utf-8")
+            (src_codex / "auth.json").write_text('{"secret":"should-not-copy"}\n', encoding="utf-8")
+
+            zip_path = root / "oc_only.zip"
+            dst_agy = dst_home / ".gemini" / "antigravity"
+            dst_t3 = dst_home / ".t3"
+            dst_oc_data = dst_home / ".local" / "share" / "opencode"
+            dst_oc_cfg = dst_home / ".config" / "opencode"
+            dst_oc_state = dst_home / ".local" / "state" / "opencode"
+            dst_codex = dst_home / ".codex"
+
+            with mock.patch.object(core, "BACKUP_ROOT", root / "backups"), \
+                 mock.patch.object(core, "is_opencode_running", return_value=[]):
+                with mock.patch.object(core, "default_opencode_state_dir", return_value=src_oc_state):
+                    core.build_bundle(
+                        src_home / ".gemini" / "antigravity",
+                        zip_path,
+                        machine="OCSrc",
+                        extras={"core_agy": False, "t3": False, "opencode": True},
+                        oc_data_dir=src_oc_data,
+                        oc_config_dir=src_oc_cfg,
+                        codex_dir=src_codex,
+                    )
+                with mock.patch.object(core, "default_opencode_state_dir", return_value=dst_oc_state):
+                    stats = core.apply_bundle(
+                        zip_path,
+                        dst_agy,
+                        force=False,
+                        t3_dir=dst_t3,
+                        oc_data_dir=dst_oc_data,
+                        oc_config_dir=dst_oc_cfg,
+                        selected_items={"core_agy": False, "t3": False, "opencode": True},
+                        codex_dir=dst_codex,
+                    )
+
+            self.assertTrue(stats["oc_restored"])
+            self.assertFalse(stats["t3_restored"])
+            self.assertTrue((dst_oc_cfg / "opencode.json").exists())
+            self.assertTrue((dst_oc_data / "auth.json").exists())
+            self.assertTrue((dst_oc_state / "prompt-history.jsonl").exists())
+            self.assertTrue((dst_codex / "skills" / ".system" / "helper" / "SKILL.md").exists())
+            self.assertFalse((dst_codex / "auth.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

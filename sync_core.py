@@ -82,6 +82,7 @@ EXTRA_ITEMS: dict[str, tuple[str, Path]] = {
     "hooks": ("_extra/gemini/config/hooks.json", Path.home() / ".gemini" / "config" / "hooks.json"),
     "codex_config": ("_extra/codex/config.toml", Path.home() / ".codex" / "config.toml"),
     "codex_auth": ("_extra/codex/auth.json", Path.home() / ".codex" / "auth.json"),
+    "codex_skills": ("_extra/codex/skills", Path.home() / ".codex" / "skills"),
     "gitconfig": ("_extra/home/gitconfig", Path.home() / ".gitconfig"),
     "ssh": ("_extra/home/ssh", Path.home() / ".ssh"),
 }
@@ -1963,9 +1964,97 @@ def backup_t3_state(t3_dir: Path, dst_root: Path | None = None) -> Path:
     return root
 
 
-def _pack_t3_dir(t3_dir: Path, stage_t3: Path, log: LogFn | None = None) -> dict[str, object]:
-    """Copy T3 Code userdata safely into stage/_t3 using SQLite online backup."""
-    if not t3_dir.exists():
+def _pack_codex_payload(codex_dir: Path, dst_codex: Path, skills_only: bool = False) -> int:
+    """Pack Codex config/auth/skills into dst_codex without copying transient logs/sqlite caches."""
+    if not codex_dir.exists():
+        return 0
+    copied = 0
+    if not skills_only:
+        for fn in ("config.toml", "auth.json"):
+            sf = codex_dir / fn
+            if sf.exists() and sf.is_file() and not _is_link_or_junction(sf):
+                df = dst_codex / fn
+                df.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(sf, df)
+                copied += 1
+    sk_dir = codex_dir / "skills"
+    if sk_dir.exists() and sk_dir.is_dir() and not _is_link_or_junction(sk_dir):
+        copied += _copytree_filtered(
+            sk_dir,
+            dst_codex / "skills",
+            skip_dirs={"node_modules", ".git", "__pycache__"},
+            skip_links=False,
+            follow_dir_links=True,
+        )
+    return copied
+
+
+def _restore_codex_payload(
+    src_codex: Path,
+    codex_dir: Path,
+    backup_dir: Path,
+    source_home: str,
+    target_home: str,
+    skills_only: bool = False,
+) -> int:
+    """Restore Codex config/auth/skills from src_codex with pre-backup and 0600 permissions."""
+    if not src_codex.exists():
+        return 0
+    written = 0
+    if not skills_only:
+        for fn in ("config.toml", "auth.json"):
+            sf = src_codex / fn
+            if not sf.exists() or not sf.is_file():
+                continue
+            df = codex_dir / fn
+            if _is_link_or_junction(df):
+                continue
+            if df.exists():
+                bkp = backup_dir / "codex" / fn
+                bkp.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    shutil.copy2(df, bkp)
+                except OSError:
+                    pass
+            df.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(sf, df)
+            written += 1
+            if fn == "config.toml":
+                _rewrite_home_in_text_file(df, source_home, target_home)
+            elif fn == "auth.json" and os.name != "nt":
+                try:
+                    os.chmod(df, 0o600)
+                except OSError:
+                    pass
+
+    src_skills = src_codex / "skills"
+    if src_skills.exists() and src_skills.is_dir():
+        dst_skills = codex_dir / "skills"
+        for root, _, files in os.walk(src_skills):
+            rel_root = Path(root).relative_to(src_skills)
+            for fn in files:
+                sf = Path(root) / fn
+                df = dst_skills / rel_root / fn
+                if _has_link_inside(df, dst_skills):
+                    continue
+                df.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(sf, df)
+                written += 1
+    return written
+
+
+def _pack_t3_dir(
+    t3_dir: Path,
+    stage_t3: Path,
+    log: LogFn | None = None,
+    codex_dir: Path | None = None,
+) -> dict[str, object]:
+    """Copy T3 Code userdata + Codex provider config/auth/skills safely into stage/_t3."""
+    c_dir = codex_dir or (Path.home() / ".codex")
+    codex_has_payload = c_dir.exists() and any(
+        (c_dir / name).exists() for name in ("config.toml", "auth.json", "skills")
+    )
+    if not t3_dir.exists() and not codex_has_payload:
         return {"t3_included": False, "t3_files": 0, "t3_projects": 0, "t3_threads": 0}
     if log:
         log(f"正在在线备份 T3 Code 数据：{t3_dir} ...")
@@ -2003,8 +2092,16 @@ def _pack_t3_dir(t3_dir: Path, stage_t3: Path, log: LogFn | None = None) -> dict
                 _t3_copy_rel_file(fp, stage_t3 / rel_root / fn)
                 t3_files += 1
 
+    codex_files = _pack_codex_payload(c_dir, stage_t3 / "_codex", skills_only=False)
+    t3_files += codex_files
+
     if log:
-        log(f"T3 Code 打包完成：{t3_files} 个文件（{projects} 个项目，{threads} 个线程）")
+        log(
+            f"T3 Code 打包完成：{t3_files} 个文件（{projects} 个项目，{threads} 个线程，"
+            f"含 settings/service.env/providers/secrets"
+            + (f" 与 Codex({codex_files} 文件)" if codex_files else "")
+            + "）"
+        )
     return {"t3_included": t3_files > 0, "t3_files": t3_files, "t3_projects": projects, "t3_threads": threads}
 
 
@@ -2018,6 +2115,7 @@ def _restore_t3_dir(
     source_t3_dir: str,
     node_env: dict[str, object],
     log: LogFn | None = None,
+    codex_dir: Path | None = None,
 ) -> dict[str, object]:
     """Restore _t3/ payload into t3_dir with pre-backup, WAL cleanup, and cross-platform path rewrite."""
     res: dict[str, object] = {"restored": False, "t3_dir": str(t3_dir), "projects": 0, "threads": 0, "files": 0}
@@ -2093,6 +2191,12 @@ def _restore_t3_dir(
     if settings_path.exists():
         if _rewrite_t3_settings(settings_path, source_home, target_home, node_env=node_env) and log:
             log(f"[T3 Code] 已自动适配跨平台路径：{settings_path}")
+
+    c_dir = codex_dir or (Path.home() / ".codex")
+    codex_restored = _restore_codex_payload(
+        src_t3 / "_codex", c_dir, backup_dir=backup_dir, source_home=source_home, target_home=target_home, skills_only=False
+    )
+    res["files"] = int(res["files"]) + codex_restored
 
     if os.name != "nt":
         for p in (t3_dir / "service.env",):
@@ -2321,8 +2425,9 @@ def _pack_opencode_dir(
     oc_config_dir: Path | None,
     stage_oc: Path,
     log: LogFn | None = None,
+    codex_dir: Path | None = None,
 ) -> dict[str, object]:
-    """Pack OpenCode configs, model keys, credentials, auth.json, and opencode.db safely."""
+    """Pack OpenCode configs, model keys, credentials, auth.json, state, and referenced codex skills."""
     cfg_dir = oc_config_dir or default_opencode_config_dir()
     data_dir = oc_data_dir or default_opencode_data_dir()
     state_dir = default_opencode_state_dir()
@@ -2335,7 +2440,7 @@ def _pack_opencode_dir(
     oc_files = 0
     if cfg_dir.exists():
         oc_files += _copytree_filtered(
-            cfg_dir, stage_oc / "config", skip_dirs=OPENCODE_SKIP_DIRS, skip_links=True, follow_dir_links=False
+            cfg_dir, stage_oc / "config", skip_dirs=OPENCODE_SKIP_DIRS, skip_links=False, follow_dir_links=True
         )
 
     sessions = 0
@@ -2366,16 +2471,19 @@ def _pack_opencode_dir(
                 oc_files += 1
 
     if state_dir.exists():
-        for fname in ("model.json", "kv.json"):
+        for fname in ("model.json", "kv.json", "prompt-history.jsonl"):
             sf = state_dir / fname
             if sf.exists() and sf.is_file():
                 df = stage_oc / "state" / fname
                 df.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(sf, df)
                 oc_files += 1
-        tui_dir = state_dir / "latest" / "tui"
-        if tui_dir.exists():
-            oc_files += _copytree_filtered(tui_dir, stage_oc / "state" / "latest" / "tui", skip_dirs=OPENCODE_SKIP_DIRS)
+        latest_dir = state_dir / "latest"
+        if latest_dir.exists():
+            oc_files += _copytree_filtered(latest_dir, stage_oc / "state" / "latest", skip_dirs=OPENCODE_SKIP_DIRS)
+
+    c_dir = codex_dir or (Path.home() / ".codex")
+    oc_files += _pack_codex_payload(c_dir, stage_oc / "_codex_skills", skills_only=True)
 
     _, inline_keys, env_refs = _count_opencode_config_providers(cfg_dir)
     captured_env: dict[str, str] = {}
@@ -2407,6 +2515,7 @@ def _restore_opencode_dir(
     source_home: str,
     target_home: str,
     log: LogFn | None = None,
+    codex_dir: Path | None = None,
 ) -> dict[str, object]:
     """Restore _opencode/ configs, keys, auth.json, and opencode.db into target machine."""
     res: dict[str, object] = {
@@ -2504,6 +2613,11 @@ def _restore_opencode_dir(
                 res["files"] = int(res["files"]) + 1
         except Exception:
             pass
+
+    c_dir = codex_dir or (Path.home() / ".codex")
+    res["files"] = int(res["files"]) + _restore_codex_payload(
+        src_oc / "_codex_skills", c_dir, backup_dir=backup_dir, source_home=source_home, target_home=target_home, skills_only=True
+    )
 
     info = inspect_opencode_dir(oc_data_dir, oc_config_dir)
     res["restored"] = True
@@ -2996,12 +3110,17 @@ def build_bundle(
     t3_dir: Path | None = None,
     oc_data_dir: Path | None = None,
     oc_config_dir: Path | None = None,
+    codex_dir: Path | None = None,
 ) -> dict:
     extras = extras or {}
     include_agy = bool(extras.get("core_agy", True))
     if extras.get("t3", False) and t3_dir is None:
         t3_dir = default_t3_dir()
-    include_t3 = bool(extras.get("t3", False)) and t3_dir is not None and t3_dir.exists()
+    c_dir = codex_dir or (Path.home() / ".codex")
+    include_t3 = bool(extras.get("t3", False)) and (
+        (t3_dir is not None and t3_dir.exists())
+        or (c_dir.exists() and any((c_dir / name).exists() for name in ("config.toml", "auth.json", "skills")))
+    )
     include_oc = bool(extras.get("opencode", False))
     if include_oc:
         oc_data_dir = oc_data_dir or default_opencode_data_dir()
@@ -3084,12 +3203,12 @@ def build_bundle(
                                 titles[s_file.stem] = t
 
         if include_t3 and t3_dir is not None:
-            t3_pack_meta = _pack_t3_dir(t3_dir, stage / "_t3", log=log)
+            t3_pack_meta = _pack_t3_dir(t3_dir, stage / "_t3", log=log, codex_dir=codex_dir)
             if t3_pack_meta.get("t3_included"):
                 included_extras.append("t3")
 
         if include_oc:
-            oc_pack_meta = _pack_opencode_dir(oc_data_dir, oc_config_dir, stage / "_opencode", log=log)
+            oc_pack_meta = _pack_opencode_dir(oc_data_dir, oc_config_dir, stage / "_opencode", log=log, codex_dir=codex_dir)
             if oc_pack_meta.get("opencode_included"):
                 included_extras.append("opencode")
 
@@ -3106,7 +3225,7 @@ def build_bundle(
         if extras.get("plugins"):
             extra_keys.extend(["plugins", "powertools_settings"])
         if extras.get("env"):
-            extra_keys.extend(["scripts", "hooks", "codex_config", "codex_auth", "gitconfig"])
+            extra_keys.extend(["scripts", "hooks", "codex_config", "codex_auth", "codex_skills", "gitconfig"])
         if extras.get("ssh"):
             extra_keys.append("ssh")
 
@@ -3342,7 +3461,7 @@ def _extra_group_for_key(key: str) -> str:
         return "mcp"
     if key in ("plugins", "powertools_settings"):
         return "plugins"
-    if key in ("scripts", "hooks", "codex_config", "codex_auth", "gitconfig"):
+    if key in ("scripts", "hooks", "codex_config", "codex_auth", "codex_skills", "gitconfig"):
         return "env"
     if key == "ssh":
         return "ssh"
@@ -3359,6 +3478,7 @@ def apply_bundle(
     oc_data_dir: Path | None = None,
     oc_config_dir: Path | None = None,
     selected_items: dict[str, bool] | None = None,
+    codex_dir: Path | None = None,
 ) -> dict:
     with zipfile.ZipFile(zip_path, "r") as zf_probe:
         names = zf_probe.namelist()
@@ -3539,6 +3659,7 @@ def apply_bundle(
                 source_t3_dir=source_t3_dir,
                 node_env=node_env,
                 log=log,
+                codex_dir=codex_dir,
             )
             if t3_restore_stats.get("restored"):
                 applied_extras.append("t3")
@@ -3556,6 +3677,7 @@ def apply_bundle(
                 source_home=source_home,
                 target_home=target_home,
                 log=log,
+                codex_dir=codex_dir,
             )
             if oc_restore_stats.get("restored"):
                 applied_extras.append("opencode")

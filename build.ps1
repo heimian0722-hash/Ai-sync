@@ -12,6 +12,9 @@ uv pip install --python "$root\.venv\Scripts\python.exe" pyinstaller
   --clean `
   --onefile `
   --noconsole `
+  --icon "$root\assets\ai-sync.ico" `
+  --add-data "$root\assets\ai-sync.ico;assets" `
+  --add-data "$root\assets\ai-sync.png;assets" `
   --name "AiSync" `
   "$root\app.py"
 

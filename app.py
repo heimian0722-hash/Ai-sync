@@ -32,9 +32,44 @@ def open_in_file_manager(path: Path | str) -> None:
         subprocess.Popen(["xdg-open", p])
 
 
+def _find_asset(name: str) -> Path | None:
+    bases = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bases.append(Path(meipass) / "assets")
+    bases.append(Path(__file__).resolve().parent / "assets")
+    for base in bases:
+        p = base / name
+        if p.exists():
+            return p
+    return None
+
+
+def _apply_window_icon(win: tk.Tk | tk.Toplevel) -> None:
+    """Apply unified blue-cyan Ai Sync icon on Windows/Linux/macOS windows."""
+    if os.name == "nt":
+        ico = _find_asset("ai-sync.ico")
+        if ico is not None:
+            try:
+                win.iconbitmap(default=str(ico))
+            except Exception:
+                try:
+                    win.iconbitmap(str(ico))
+                except Exception:
+                    pass
+    png = _find_asset("ai-sync.png")
+    if png is not None:
+        try:
+            img = tk.PhotoImage(file=str(png))
+            win.iconphoto(True, img)
+            setattr(win, "_icon_img", img)
+        except Exception:
+            pass
+
+
 SCOPE_LABELS: list[tuple[str, str]] = [
     ("core_agy", "Antigravity 会话"),
-    ("t3", "T3 Code (.t3)"),
+    ("t3", "T3 Code (.t3 含模型/Key/Codex)"),
     ("opencode", "OpenCode (含模型Key)"),
     ("rules", "全局规则"),
     ("mcp", "MCP 配置"),
@@ -52,6 +87,7 @@ class AiSyncApp:
         self.root.title("Ai Sync")
         self.root.geometry("940x810")
         self.root.minsize(860, 680)
+        _apply_window_icon(self.root)
 
         self.cfg = core.load_config()
         self.log_queue: queue.Queue[str] = queue.Queue()
@@ -126,14 +162,28 @@ class AiSyncApp:
         r_sw.pack(fill="x")
         ttk.Label(r_sw, text="AI 软件：", width=9).pack(side="left")
         ttk.Checkbutton(r_sw, text="Antigravity 会话", variable=self.var_core_agy).pack(side="left", padx=(2, 10))
-        ttk.Checkbutton(r_sw, text="T3 Code (.t3)", variable=self.var_ext_t3).pack(side="left", padx=(2, 10))
+        ttk.Checkbutton(r_sw, text="T3 Code (.t3 含模型/Key/Codex)", variable=self.var_ext_t3).pack(side="left", padx=(2, 10))
         ttk.Checkbutton(r_sw, text="OpenCode (含模型Key)", variable=self.var_ext_opencode).pack(side="left", padx=(2, 10))
 
         ttk.Button(r_sw, text="清空", width=5, command=lambda: self._apply_preset([])).pack(side="right", padx=(2, 0))
         ttk.Button(r_sw, text="全选", width=5, command=self._toggle_all_extras).pack(side="right", padx=2)
-        ttk.Button(r_sw, text="仅 OpenCode", command=lambda: self._apply_preset(["opencode"])).pack(side="right", padx=2)
-        ttk.Button(r_sw, text="仅 T3", width=6, command=lambda: self._apply_preset(["t3"])).pack(side="right", padx=2)
-        ttk.Button(r_sw, text="仅 AGY", width=7, command=lambda: self._apply_preset(["core_agy"])).pack(side="right", padx=2)
+        ttk.Button(
+            r_sw,
+            text="仅 OpenCode",
+            command=lambda: self._apply_preset(["opencode", "agents_skills", "skills", "plugins"]),
+        ).pack(side="right", padx=2)
+        ttk.Button(
+            r_sw,
+            text="仅 T3",
+            width=6,
+            command=lambda: self._apply_preset(["t3", "agents_skills", "skills", "mcp", "rules"]),
+        ).pack(side="right", padx=2)
+        ttk.Button(
+            r_sw,
+            text="仅 AGY",
+            width=7,
+            command=lambda: self._apply_preset(["core_agy", "rules", "mcp", "skills", "agents_skills", "plugins"]),
+        ).pack(side="right", padx=2)
 
         r_ext1 = ttk.Frame(lf_scope)
         r_ext1.pack(fill="x", pady=(5, 0))
@@ -705,6 +755,7 @@ class AiSyncApp:
         dlg.title("同步完成")
         dlg.geometry("760x560")
         dlg.minsize(640, 420)
+        _apply_window_icon(dlg)
         dlg.transient(self.root)
         dlg.grab_set()
 
@@ -956,7 +1007,7 @@ class AiSyncApp:
         if extras.get("core_agy") and not binfo["has_agy"]:
             missing_in_zip.append("Antigravity 会话")
         if extras.get("t3") and not binfo["has_t3"]:
-            missing_in_zip.append("T3 Code (.t3)")
+            missing_in_zip.append("T3 Code (.t3 含模型/Key/Codex)")
         if extras.get("opencode") and not binfo["has_opencode"]:
             missing_in_zip.append("OpenCode (含模型Key)")
         if missing_in_zip:

@@ -21,6 +21,7 @@ pyinstaller \
   --noconfirm \
   --clean \
   --windowed \
+  --add-data "$ROOT/assets/ai-sync.png:assets" \
   --name "AiSync" \
   "$ROOT/app.py"
 
