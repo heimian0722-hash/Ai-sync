@@ -53,7 +53,7 @@ if command -v dpkg-deb >/dev/null 2>&1; then
       ;;
   esac
 
-  PKG_VER="${AISYNC_VERSION:-1.0.4}"
+  PKG_VER="${AISYNC_VERSION:-1.0.5}"
   PKG_VER="${PKG_VER#v}"
   STAGE="$ROOT/dist/deb_stage"
   DEB_OUT="$ROOT/dist/AiSync-linux-${ASSET_ARCH}.deb"

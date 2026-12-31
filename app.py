@@ -92,6 +92,8 @@ class AiSyncApp:
         self.cfg = core.load_config()
         self.log_queue: queue.Queue[str] = queue.Queue()
         self.server: core.SyncShareServer | None = None
+        self._closing = False
+        self._poll_after_id: str | None = None
 
         self.var_agy_dir = tk.StringVar()
         self.var_t3_dir = tk.StringVar()
@@ -308,6 +310,8 @@ class AiSyncApp:
         self.log_queue.put(msg)
 
     def _poll_logs(self) -> None:
+        if self._closing:
+            return
         try:
             while True:
                 line = self.log_queue.get_nowait()
@@ -317,7 +321,8 @@ class AiSyncApp:
                 self.txt_log.configure(state="disabled")
         except queue.Empty:
             pass
-        self.root.after(120, self._poll_logs)
+        if not self._closing:
+            self._poll_after_id = self.root.after(120, self._poll_logs)
 
     def _get_extras(self) -> dict[str, bool]:
         return {k: v.get() for k, v in self._scope_vars.items()}
@@ -1043,10 +1048,36 @@ class AiSyncApp:
         self._run_bg(task)
 
     def _on_close(self) -> None:
-        self._persist_cfg()
-        if self.server:
-            self.server.stop()
-        self.root.destroy()
+        if self._closing:
+            return
+        self._closing = True
+        if self._poll_after_id is not None:
+            try:
+                self.root.after_cancel(self._poll_after_id)
+            except Exception:
+                pass
+            self._poll_after_id = None
+        try:
+            try:
+                self._persist_cfg()
+            except Exception:
+                pass
+            srv = self.server
+            self.server = None
+            if srv is not None:
+                try:
+                    srv.stop(wait_timeout=1.2)
+                except Exception:
+                    pass
+        finally:
+            try:
+                self.root.quit()
+            except Exception:
+                pass
+            try:
+                self.root.destroy()
+            except Exception:
+                pass
 
 
 def main() -> None:

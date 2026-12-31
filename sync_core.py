@@ -1634,6 +1634,51 @@ def default_opencode_state_dir() -> Path:
     return (Path(xdg_state).expanduser() / "opencode") if xdg_state else (Path.home() / ".local" / "state" / "opencode")
 
 
+def detect_opencode_desktop_dirs() -> list[Path]:
+    """Locate OpenCode Desktop app settings directories (contains opencode.sqlite)."""
+    home = Path.home()
+    raw: list[Path] = []
+    if sys.platform == "darwin":
+        app_sup = home / "Library" / "Application Support"
+        raw.extend([app_sup / "rune-opencode.stable", app_sup / "ai.opencode.desktop"])
+    elif os.name == "nt":
+        for env_key in ("LOCALAPPDATA", "APPDATA"):
+            base = os.environ.get(env_key, "").strip()
+            if base:
+                bp = Path(base)
+                raw.extend([bp / "rune-opencode.stable", bp / "ai.opencode.desktop"])
+    else:
+        xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+        base = Path(xdg_data).expanduser() if xdg_data else (home / ".local" / "share")
+        raw.extend([base / "rune-opencode.stable", base / "ai.opencode.desktop"])
+
+    seen: set[str] = set()
+    out: list[Path] = []
+    for p in raw:
+        if not p.exists():
+            continue
+        key = os.path.normcase(str(p.resolve(strict=False)))
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    out.sort(key=lambda p: (1 if (p / "opencode.sqlite").exists() else 0), reverse=True)
+    return out
+
+
+def default_opencode_desktop_dir() -> Path:
+    dirs = detect_opencode_desktop_dirs()
+    if dirs:
+        return dirs[0]
+    home = Path.home()
+    if sys.platform == "darwin":
+        return home / "Library" / "Application Support" / "rune-opencode.stable"
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA", "").strip() or os.environ.get("APPDATA", "").strip()
+        return (Path(base) / "rune-opencode.stable") if base else (home / "AppData" / "Local" / "rune-opencode.stable")
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    return (Path(xdg_data).expanduser() if xdg_data else (home / ".local" / "share")) / "rune-opencode.stable"
+
+
 def _classify_ipv4(ip: str, tailscale_ips: list[str], lan_ips: list[str]) -> None:
     if not re.match(r"^\d+\.\d+\.\d+\.\d+$", ip):
         return
@@ -1775,8 +1820,31 @@ def sqlite_online_backup(src: Path, dst: Path) -> None:
     if dst.exists():
         dst.unlink()
     src_uri = f"file:{src.as_posix()}?mode=ro"
-    with contextlib.closing(sqlite3.connect(src_uri, uri=True, timeout=30)) as s_con:
-        with contextlib.closing(sqlite3.connect(dst, timeout=30)) as d_con:
+    try:
+        import time as _time
+
+        t_start = _time.monotonic()
+
+        def _guard(_status: int, _remaining: int, _total: int) -> int:
+            if _time.monotonic() - t_start > 5.0:
+                return 0
+            return 1
+
+        with contextlib.closing(sqlite3.connect(src_uri, uri=True, timeout=1.5)) as s_con:
+            # Probe read access first so exclusive-locked DBs don't spin inside backup()
+            s_con.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
+            with contextlib.closing(sqlite3.connect(dst, timeout=5.0)) as d_con:
+                s_con.backup(d_con, pages=256, progress=_guard)
+        return
+    except (sqlite3.OperationalError, sqlite3.DatabaseError) as exc:
+        low = str(exc).lower()
+        if not any(tok in low for tok in ("locked", "busy", "interrupt")):
+            raise
+    if dst.exists():
+        dst.unlink()
+    imm_uri = f"file:{src.as_posix()}?immutable=1"
+    with contextlib.closing(sqlite3.connect(imm_uri, uri=True, timeout=2.0)) as s_con:
+        with contextlib.closing(sqlite3.connect(dst, timeout=5.0)) as d_con:
             s_con.backup(d_con)
 
 
@@ -2426,12 +2494,14 @@ def _pack_opencode_dir(
     stage_oc: Path,
     log: LogFn | None = None,
     codex_dir: Path | None = None,
+    oc_desktop_dir: Path | None = None,
 ) -> dict[str, object]:
-    """Pack OpenCode configs, model keys, credentials, auth.json, state, and referenced codex skills."""
+    """Pack OpenCode configs, model keys, credentials, auth.json, state, desktop settings DB, and codex skills."""
     cfg_dir = oc_config_dir or default_opencode_config_dir()
     data_dir = oc_data_dir or default_opencode_data_dir()
     state_dir = default_opencode_state_dir()
-    if not cfg_dir.exists() and not data_dir.exists():
+    desktop_dir = oc_desktop_dir or default_opencode_desktop_dir()
+    if not cfg_dir.exists() and not data_dir.exists() and not (desktop_dir.exists() and (desktop_dir / "opencode.sqlite").exists()):
         return {"opencode_included": False, "oc_files": 0, "oc_sessions": 0, "oc_keys": 0}
 
     if log:
@@ -2485,6 +2555,18 @@ def _pack_opencode_dir(
     c_dir = codex_dir or (Path.home() / ".codex")
     oc_files += _pack_codex_payload(c_dir, stage_oc / "_codex_skills", skills_only=True)
 
+    if desktop_dir.exists():
+        desk_db = desktop_dir / "opencode.sqlite"
+        if desk_db.exists():
+            sqlite_online_backup(desk_db, stage_oc / "desktop" / "opencode.sqlite")
+            oc_files += 1
+        last_exit = desktop_dir / "last-exit.bin"
+        if last_exit.exists() and last_exit.is_file():
+            df = stage_oc / "desktop" / "last-exit.bin"
+            df.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(last_exit, df)
+            oc_files += 1
+
     _, inline_keys, env_refs = _count_opencode_config_providers(cfg_dir)
     captured_env: dict[str, str] = {}
     for var_name in sorted(set(env_refs) | set(OPENCODE_COMMON_ENV_VARS)):
@@ -2516,6 +2598,7 @@ def _restore_opencode_dir(
     target_home: str,
     log: LogFn | None = None,
     codex_dir: Path | None = None,
+    oc_desktop_dir: Path | None = None,
 ) -> dict[str, object]:
     """Restore _opencode/ configs, keys, auth.json, and opencode.db into target machine."""
     res: dict[str, object] = {
@@ -2618,6 +2701,34 @@ def _restore_opencode_dir(
     res["files"] = int(res["files"]) + _restore_codex_payload(
         src_oc / "_codex_skills", c_dir, backup_dir=backup_dir, source_home=source_home, target_home=target_home, skills_only=True
     )
+
+    src_desktop = src_oc / "desktop"
+    if src_desktop.exists():
+        target_desktop = oc_desktop_dir or default_opencode_desktop_dir()
+        target_desktop.mkdir(parents=True, exist_ok=True)
+        src_desk_db = src_desktop / "opencode.sqlite"
+        if src_desk_db.exists():
+            dst_desk_db = target_desktop / "opencode.sqlite"
+            if dst_desk_db.exists():
+                bkp_db = backup_dir / "opencode_desktop" / "opencode.sqlite"
+                bkp_db.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    shutil.copy2(dst_desk_db, bkp_db)
+                except OSError:
+                    pass
+            for suffix in ("-wal", "-shm", "-journal", "-boot"):
+                side = dst_desk_db.with_name(dst_desk_db.name + suffix)
+                if side.exists():
+                    try:
+                        side.unlink()
+                    except OSError:
+                        pass
+            shutil.copy2(src_desk_db, dst_desk_db)
+            res["files"] = int(res["files"]) + 1
+        src_last = src_desktop / "last-exit.bin"
+        if src_last.exists():
+            shutil.copy2(src_last, target_desktop / "last-exit.bin")
+            res["files"] = int(res["files"]) + 1
 
     info = inspect_opencode_dir(oc_data_dir, oc_config_dir)
     res["restored"] = True
@@ -3111,6 +3222,7 @@ def build_bundle(
     oc_data_dir: Path | None = None,
     oc_config_dir: Path | None = None,
     codex_dir: Path | None = None,
+    oc_desktop_dir: Path | None = None,
 ) -> dict:
     extras = extras or {}
     include_agy = bool(extras.get("core_agy", True))
@@ -3125,7 +3237,12 @@ def build_bundle(
     if include_oc:
         oc_data_dir = oc_data_dir or default_opencode_data_dir()
         oc_config_dir = oc_config_dir or default_opencode_config_dir()
-        include_oc = oc_data_dir.exists() or oc_config_dir.exists()
+        desk_check = oc_desktop_dir or default_opencode_desktop_dir()
+        include_oc = (
+            oc_data_dir.exists()
+            or oc_config_dir.exists()
+            or (desk_check.exists() and (desk_check / "opencode.sqlite").exists())
+        )
     if log:
         targets = []
         if include_agy:
@@ -3208,7 +3325,14 @@ def build_bundle(
                 included_extras.append("t3")
 
         if include_oc:
-            oc_pack_meta = _pack_opencode_dir(oc_data_dir, oc_config_dir, stage / "_opencode", log=log, codex_dir=codex_dir)
+            oc_pack_meta = _pack_opencode_dir(
+                oc_data_dir,
+                oc_config_dir,
+                stage / "_opencode",
+                log=log,
+                codex_dir=codex_dir,
+                oc_desktop_dir=oc_desktop_dir,
+            )
             if oc_pack_meta.get("opencode_included"):
                 included_extras.append("opencode")
 
@@ -3479,6 +3603,7 @@ def apply_bundle(
     oc_config_dir: Path | None = None,
     selected_items: dict[str, bool] | None = None,
     codex_dir: Path | None = None,
+    oc_desktop_dir: Path | None = None,
 ) -> dict:
     with zipfile.ZipFile(zip_path, "r") as zf_probe:
         names = zf_probe.namelist()
@@ -3678,6 +3803,7 @@ def apply_bundle(
                 target_home=target_home,
                 log=log,
                 codex_dir=codex_dir,
+                oc_desktop_dir=oc_desktop_dir,
             )
             if oc_restore_stats.get("restored"):
                 applied_extras.append("opencode")
@@ -3992,17 +4118,33 @@ class SyncShareServer:
         if self.log:
             self.log(f"局域网/Tailscale 共享服务已启动：端口 {self.port}")
 
-    def stop(self) -> None:
-        if self._httpd is not None:
+    def stop(self, wait_timeout: float = 2.0) -> None:
+        httpd = self._httpd
+        self._httpd = None
+        self._thread = None
+        if httpd is None:
+            return
+
+        def _do_stop() -> None:
             try:
-                self._httpd.shutdown()
-                self._httpd.server_close()
+                httpd.shutdown()
             except Exception:
                 pass
-            self._httpd = None
-            self._thread = None
-            if self.log:
-                self.log("局域网/Tailscale 共享服务已停止。")
+            try:
+                httpd.server_close()
+            except Exception:
+                pass
+
+        stopper = threading.Thread(target=_do_stop, daemon=True)
+        stopper.start()
+        stopper.join(timeout=max(0.1, wait_timeout))
+        if stopper.is_alive():
+            try:
+                httpd.server_close()
+            except Exception:
+                pass
+        if self.log:
+            self.log("局域网/Tailscale 共享服务已停止。")
 
 
 def normalize_peer_url(peer: str, default_port: int = DEFAULT_PORT) -> str:

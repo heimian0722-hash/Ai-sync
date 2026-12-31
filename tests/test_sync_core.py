@@ -190,13 +190,15 @@ class AiSyncTests(unittest.TestCase):
                 con.commit()
             zip_path = root / "bundle.zip"
 
-            with mock.patch.object(core, "BACKUP_ROOT", root / "backups"):
+            with mock.patch.object(core, "BACKUP_ROOT", root / "backups"), \
+                 mock.patch("pathlib.Path.home", return_value=root / "isolated_home"):
                 manifest = core.build_bundle(
                     src_agy,
                     zip_path,
                     machine="SourceWin",
                     extras={"core_agy": True, "t3": True},
                     t3_dir=src_t3,
+                    codex_dir=root / "no_codex",
                 )
                 self.assertEqual(manifest["app"], "Ai Sync")
                 self.assertTrue(manifest["t3_included"])
@@ -215,7 +217,7 @@ class AiSyncTests(unittest.TestCase):
 
                 dst_agy = root / "dst_agy"
                 dst_t3 = root / "dst_t3"
-                stats = core.apply_bundle(zip_path, dst_agy, force=True, t3_dir=dst_t3)
+                stats = core.apply_bundle(zip_path, dst_agy, force=True, t3_dir=dst_t3, codex_dir=root / "dst_codex")
 
             self.assertTrue(stats["t3_restored"])
             self.assertEqual(stats["t3_projects"], 1)
@@ -248,7 +250,8 @@ class AiSyncTests(unittest.TestCase):
                 s.bind(("127.0.0.1", 0))
                 srv.port = s.getsockname()[1]
 
-            with mock.patch.object(core, "BACKUP_ROOT", root / "backups"):
+            with mock.patch.object(core, "BACKUP_ROOT", root / "backups"), \
+                 mock.patch("pathlib.Path.home", return_value=root / "isolated_home"):
                 srv.start()
                 try:
                     info = core.fetch_peer_info(f"127.0.0.1:{srv.port}", token="sec123")
@@ -345,7 +348,10 @@ class AiSyncTests(unittest.TestCase):
             zip_path = root / "oc-bundle.zip"
 
             with mock.patch.dict(os.environ, {"SUB2API_API_KEY": "sk-env-secret-999"}):
-                with mock.patch.object(core, "BACKUP_ROOT", root / "backups"):
+                with mock.patch.object(core, "BACKUP_ROOT", root / "backups"), \
+                     mock.patch("pathlib.Path.home", return_value=root / "isolated_home"), \
+                     mock.patch.object(core, "default_opencode_state_dir", return_value=root / "isolated_state"), \
+                     mock.patch.object(core, "default_opencode_desktop_dir", return_value=root / "isolated_desk"):
                     info = core.inspect_opencode_dir(src_oc_data, src_oc_cfg)
                     self.assertTrue(info["exists"])
                     self.assertEqual(info["sessions"], 1)
@@ -413,7 +419,10 @@ class AiSyncTests(unittest.TestCase):
                 s.bind(("127.0.0.1", 0))
                 srv.port = s.getsockname()[1]
 
-            with mock.patch.object(core, "BACKUP_ROOT", root / "backups"):
+            with mock.patch.object(core, "BACKUP_ROOT", root / "backups"), \
+                 mock.patch("pathlib.Path.home", return_value=root / "isolated_home"), \
+                 mock.patch.object(core, "default_opencode_state_dir", return_value=root / "isolated_state"), \
+                 mock.patch.object(core, "default_opencode_desktop_dir", return_value=root / "isolated_desk"):
                 srv.start()
                 try:
                     info = core.fetch_peer_info(f"127.0.0.1:{srv.port}", token="ocsec")
@@ -450,7 +459,10 @@ class AiSyncTests(unittest.TestCase):
             dst_oc_data = root / "dst_home" / ".local" / "share" / "opencode"
             dst_oc_cfg = root / "dst_home" / ".config" / "opencode"
 
-            with mock.patch.object(core, "BACKUP_ROOT", root / "backups"):
+            with mock.patch.object(core, "BACKUP_ROOT", root / "backups"), \
+                 mock.patch("pathlib.Path.home", return_value=root / "isolated_home"), \
+                 mock.patch.object(core, "default_opencode_state_dir", return_value=root / "isolated_state"), \
+                 mock.patch.object(core, "default_opencode_desktop_dir", return_value=root / "isolated_desk"):
                 core.build_bundle(
                     src_agy,
                     zip_path,
@@ -468,7 +480,10 @@ class AiSyncTests(unittest.TestCase):
                 # Even when Antigravity & T3 are running, OpenCode-only restore must succeed & isolate
                 with mock.patch.object(core, "is_antigravity_running", return_value=["antigravity"]), \
                      mock.patch.object(core, "is_t3_running", return_value=["t3"]), \
-                     mock.patch.object(core, "is_opencode_running", return_value=[]):
+                     mock.patch.object(core, "is_opencode_running", return_value=[]), \
+                     mock.patch("pathlib.Path.home", return_value=root / "isolated_home"), \
+                     mock.patch.object(core, "default_opencode_state_dir", return_value=root / "isolated_state"), \
+                     mock.patch.object(core, "default_opencode_desktop_dir", return_value=root / "isolated_desk"):
                     stats = core.apply_bundle(
                         zip_path,
                         dst_agy,
@@ -512,7 +527,10 @@ class AiSyncTests(unittest.TestCase):
             with mock.patch.object(core, "BACKUP_ROOT", root / "backups"), \
                  mock.patch.object(core, "is_antigravity_running", return_value=["antigravity"]), \
                  mock.patch.object(core, "is_t3_running", return_value=["t3"]), \
-                 mock.patch.object(core, "is_opencode_running", return_value=[]):
+                 mock.patch.object(core, "is_opencode_running", return_value=[]), \
+                 mock.patch("pathlib.Path.home", return_value=root / "isolated_home"), \
+                 mock.patch.object(core, "default_opencode_state_dir", return_value=root / "isolated_state"), \
+                 mock.patch.object(core, "default_opencode_desktop_dir", return_value=root / "isolated_desk"):
                 srv.start()
                 try:
                     stats = core.download_and_apply_from_peer(
@@ -592,6 +610,13 @@ class AiSyncTests(unittest.TestCase):
             src_oc_state.mkdir(parents=True)
             (src_oc_state / "prompt-history.jsonl").write_text('{"input":"hello"}\n', encoding="utf-8")
 
+            src_oc_desk = src_home / ".local" / "share" / "rune-opencode.stable"
+            src_oc_desk.mkdir(parents=True)
+            with contextlib.closing(sqlite3.connect(src_oc_desk / "opencode.sqlite")) as con:
+                con.execute("CREATE TABLE state (name TEXT, key TEXT, value TEXT)")
+                con.execute("INSERT INTO state VALUES ('opencode.global.dat', 'language', 'zh-CN')")
+                con.commit()
+
             src_codex = src_home / ".codex"
             (src_codex / "skills" / ".system" / "helper").mkdir(parents=True)
             (src_codex / "skills" / ".system" / "helper" / "SKILL.md").write_text("# OC Sys Skill\n", encoding="utf-8")
@@ -603,6 +628,7 @@ class AiSyncTests(unittest.TestCase):
             dst_oc_data = dst_home / ".local" / "share" / "opencode"
             dst_oc_cfg = dst_home / ".config" / "opencode"
             dst_oc_state = dst_home / ".local" / "state" / "opencode"
+            dst_oc_desk = dst_home / ".local" / "share" / "rune-opencode.stable"
             dst_codex = dst_home / ".codex"
 
             with mock.patch.object(core, "BACKUP_ROOT", root / "backups"), \
@@ -616,6 +642,7 @@ class AiSyncTests(unittest.TestCase):
                         oc_data_dir=src_oc_data,
                         oc_config_dir=src_oc_cfg,
                         codex_dir=src_codex,
+                        oc_desktop_dir=src_oc_desk,
                     )
                 with mock.patch.object(core, "default_opencode_state_dir", return_value=dst_oc_state):
                     stats = core.apply_bundle(
@@ -627,6 +654,7 @@ class AiSyncTests(unittest.TestCase):
                         oc_config_dir=dst_oc_cfg,
                         selected_items={"core_agy": False, "t3": False, "opencode": True},
                         codex_dir=dst_codex,
+                        oc_desktop_dir=dst_oc_desk,
                     )
 
             self.assertTrue(stats["oc_restored"])
@@ -634,8 +662,26 @@ class AiSyncTests(unittest.TestCase):
             self.assertTrue((dst_oc_cfg / "opencode.json").exists())
             self.assertTrue((dst_oc_data / "auth.json").exists())
             self.assertTrue((dst_oc_state / "prompt-history.jsonl").exists())
+            self.assertTrue((dst_oc_desk / "opencode.sqlite").exists())
+            with contextlib.closing(sqlite3.connect(dst_oc_desk / "opencode.sqlite")) as con:
+                row = con.execute("SELECT value FROM state WHERE key='language'").fetchone()
+                self.assertEqual(row[0], "zh-CN")
             self.assertTrue((dst_codex / "skills" / ".system" / "helper" / "SKILL.md").exists())
             self.assertFalse((dst_codex / "auth.json").exists())
+
+    def test_sync_share_server_stop_with_timeout_is_fast_and_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv = core.SyncShareServer(_make_agy_dir(root / "agy"), machine="Srv", port=0)
+            import socket
+            with contextlib.closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
+                s.bind(("127.0.0.1", 0))
+                srv.port = s.getsockname()[1]
+            srv.start()
+            self.assertTrue(srv.is_running)
+            srv.stop(wait_timeout=0.5)
+            self.assertFalse(srv.is_running)
+            srv.stop(wait_timeout=0.5)  # idempotent
 
 
 if __name__ == "__main__":
