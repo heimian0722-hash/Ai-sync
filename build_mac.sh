@@ -24,5 +24,13 @@ pyinstaller \
   --name "AiSync" \
   "$ROOT/app.py"
 
+rm -rf "$ROOT/dist/dmg_stage" "$ROOT/dist/AiSync-macOS.dmg"
+mkdir -p "$ROOT/dist/dmg_stage"
+cp -R "$ROOT/dist/AiSync.app" "$ROOT/dist/dmg_stage/"
+ln -s /Applications "$ROOT/dist/dmg_stage/Applications"
+hdiutil create -volname "Ai Sync" -srcfolder "$ROOT/dist/dmg_stage" -ov -format UDZO "$ROOT/dist/AiSync-macOS.dmg"
+rm -rf "$ROOT/dist/dmg_stage"
+
 echo ""
 echo "BUILD DONE: $ROOT/dist/AiSync.app"
+echo "DMG DONE:   $ROOT/dist/AiSync-macOS.dmg"

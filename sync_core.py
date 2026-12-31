@@ -1662,7 +1662,9 @@ def get_local_ips() -> dict[str, list[str]]:
         except Exception:
             pass
 
+    iface_scanned = False
     if sys.platform.startswith("linux") and shutil.which("ip"):
+        iface_scanned = True
         try:
             res = subprocess.run(["ip", "-4", "-o", "addr", "show", "scope", "global"], capture_output=True, text=True, timeout=3)
             if res.returncode == 0:
@@ -1671,6 +1673,7 @@ def get_local_ips() -> dict[str, list[str]]:
         except Exception:
             pass
     elif sys.platform == "darwin" and shutil.which("ifconfig"):
+        iface_scanned = True
         try:
             res = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=3)
             if res.returncode == 0:
@@ -1679,18 +1682,21 @@ def get_local_ips() -> dict[str, list[str]]:
         except Exception:
             pass
 
-    try:
-        hostname = socket.gethostname()
-        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
-            _classify_ipv4(info[4][0], tailscale_ips, lan_ips)
-    except Exception:
-        pass
-
     for probe_host in ("8.8.8.8", "10.0.0.1", "192.168.1.1"):
         try:
             with contextlib.closing(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)) as sock:
+                sock.settimeout(1.0)
                 sock.connect((probe_host, 80))
                 _classify_ipv4(sock.getsockname()[0], tailscale_ips, lan_ips)
+        except Exception:
+            pass
+
+    # Avoid macOS/Linux mDNS .local DNS stalls in getaddrinfo when interface scan already ran
+    if os.name == "nt" or (not iface_scanned and not lan_ips and not tailscale_ips):
+        try:
+            hostname = socket.gethostname()
+            for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+                _classify_ipv4(info[4][0], tailscale_ips, lan_ips)
         except Exception:
             pass
 

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.0)"
+        description: "Release tag (e.g. v1.0.1)"
         required: true
-        default: "v1.0.0"
+        default: "v1.0.1"
 
 permissions:
   contents: write
@@ -33,17 +33,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Install PyInstaller and build AiSync.exe
+      - name: Install PyInstaller and build AiSync-windows-x86_64.exe
         run: |
           python -m pip install --upgrade pip pyinstaller
           pyinstaller --noconfirm --clean --onefile --noconsole --name "AiSync" app.py
-          Compress-Archive -Path dist/AiSync.exe -DestinationPath AiSync-windows-x86_64.zip -Force
+          Copy-Item dist/AiSync.exe AiSync-windows-x86_64.exe -Force
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows
-          path: |
-            dist/AiSync.exe
-            AiSync-windows-x86_64.zip
+          path: AiSync-windows-x86_64.exe
 
   build-linux-x64:
     needs: test
@@ -53,18 +51,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Install tkinter & build AiSync (Linux x86_64)
+      - name: Install tkinter & build AiSync-linux-x86_64
         run: |
           sudo apt-get update
           sudo apt-get install -y python3-tk binutils
           python -m pip install --upgrade pip pyinstaller
           pyinstaller --noconfirm --clean --onefile --windowed --name "AiSync" app.py
-          chmod +x dist/AiSync
-          tar -czf AiSync-linux-x86_64.tar.gz -C dist AiSync
+          cp dist/AiSync AiSync-linux-x86_64
+          chmod +x AiSync-linux-x86_64
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux-x64
-          path: AiSync-linux-x86_64.tar.gz
+          path: AiSync-linux-x86_64
 
   build-linux-arm64:
     needs: test
@@ -74,18 +72,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Install tkinter & build AiSync (Linux ARM64)
+      - name: Install tkinter & build AiSync-linux-arm64
         run: |
           sudo apt-get update
           sudo apt-get install -y python3-tk binutils file
           python -m pip install --upgrade pip pyinstaller
           pyinstaller --noconfirm --clean --onefile --windowed --name "AiSync" app.py
-          chmod +x dist/AiSync
-          tar -czf AiSync-linux-arm64.tar.gz -C dist AiSync
+          cp dist/AiSync AiSync-linux-arm64
+          chmod +x AiSync-linux-arm64
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux-arm64
-          path: AiSync-linux-arm64.tar.gz
+          path: AiSync-linux-arm64
 
   publish-release:
     needs: [build-windows, build-linux-x64, build-linux-arm64]
@@ -105,12 +103,12 @@ jobs:
           prerelease: false
           generate_release_notes: true
           body: |
-            ## Ai Sync 多平台版本下载
+            ## Ai Sync 多平台直接下载（免解压）
 
-            - **Windows (x86_64)**：`AiSync.exe` 或 `AiSync-windows-x86_64.zip`
-            - **Linux (x86_64)**：`AiSync-linux-x86_64.tar.gz`（解压后执行 `./AiSync`）
-            - **Linux (ARM64 / aarch64)**：`AiSync-linux-arm64.tar.gz`（解压后执行 `./AiSync`）
-            - **macOS (`AiSync.app`)**：若下方附件暂未附带 `AiSync-macOS.zip`（受 GitHub macOS ARM64 公共 runner 队列限流影响，队列空闲时会自动补传），可下载源码包并在 Mac 终端运行 `./build_mac.sh` 或 `python3 app.py`。
+            - **Windows (x86_64)**：`AiSync-windows-x86_64.exe`（直接双击运行）
+            - **macOS (`AiSync.app`)**：`AiSync-macOS.dmg`（打开后拖入「应用程序」；如遇未签名拦截可运行 `xattr -dr com.apple.quarantine /Applications/AiSync.app`）
+            - **Linux (x86_64)**：`AiSync-linux-x86_64`（下载后执行 `chmod +x AiSync-linux-x86_64 && ./AiSync-linux-x86_64`）
+            - **Linux (ARM64 / aarch64)**：`AiSync-linux-arm64`（下载后执行 `chmod +x AiSync-linux-arm64 && ./AiSync-linux-arm64`）
 
             ### 本版本支持同步内容
             - **Antigravity**：会话库（SQLite WAL 热备份）、标题/置顶/分组注解、`brain/`、`chapter_titles/`、`media_cas/`、`conversation_summaries.db` 及清理残留
@@ -118,28 +116,31 @@ jobs:
             - **OpenCode (`~/.config/opencode` + `~/.local/share/opencode`)**：`opencode.json` / `providers` 模型与 `apiKey`、`opencode.db`（会话、`credential`、`account`、`env_secret`）、`auth.json`、`{env:*}` 环境变量密钥
             - **换机部署项**：全局规则、Skills (`.gemini` / `.agents`)、MCP 配置（跨平台自动重写路径）、插件目录+启停状态、`scripts`/`codex`/`gitconfig`/`hooks.json`、`~/.ssh`
           files: |
-            artifacts/AiSync.exe
-            artifacts/AiSync-windows-x86_64.zip
-            artifacts/AiSync-linux-x86_64.tar.gz
-            artifacts/AiSync-linux-arm64.tar.gz
+            artifacts/AiSync-windows-x86_64.exe
+            artifacts/AiSync-linux-x86_64
+            artifacts/AiSync-linux-arm64
 
   publish-macos-asset:
     needs: publish-release
     runs-on: macos-15
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Check tkinter and build AiSync.app
+      - name: Check tkinter & build AiSync-macOS.dmg
         run: |
           python -c "import tkinter; print('tkinter OK')"
+          python -m unittest discover -s tests -v
           python -m pip install --upgrade pip pyinstaller
           pyinstaller --noconfirm --clean --windowed --name "AiSync" app.py
-          ditto -c -k --sequesterRsrc --keepParent dist/AiSync.app AiSync-macOS.zip
-      - name: Attach AiSync-macOS.zip to Release
+          mkdir -p dmg_stage
+          cp -R dist/AiSync.app dmg_stage/
+          ln -s /Applications dmg_stage/Applications
+          hdiutil create -volname "Ai Sync" -srcfolder dmg_stage -ov -format UDZO AiSync-macOS.dmg
+          ls -lh AiSync-macOS.dmg
+      - name: Attach AiSync-macOS.dmg to Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
-          files: AiSync-macOS.zip
+          files: AiSync-macOS.dmg
