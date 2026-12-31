@@ -25,6 +25,14 @@
 | macOS | `~/.gemini/antigravity` 或 `~/.gemini/antigravity-cli` | `~/.t3` | `~/.config/opencode` / `~/.local/share/opencode` |
 | Linux (x86_64 / ARM64) | `~/.gemini/antigravity-cli` 或 `~/.gemini/antigravity` | `~/.t3`（支持 `T3CODE_HOME`） | `~/.config/opencode` / `~/.local/share/opencode` |
 
+## 下载使用
+
+前往本仓库 **[Releases 页面](https://github.com/heimian0722-hash/Ai-sync/releases)** 下载对应系统版本：
+- **Windows (x86_64)**：`AiSync.exe` 或 `AiSync-windows-x86_64.zip`
+- **Linux (x86_64)**：`AiSync-linux-x86_64.tar.gz`
+- **Linux (ARM64 / aarch64)**：`AiSync-linux-arm64.tar.gz`
+- **macOS**：`AiSync-macOS.zip`（如尚未附带，可下载源码执行 `./build_mac.sh` 或 `python3 app.py`）
+
 ## 打包构建
 
 - **Windows**：`powershell -ExecutionPolicy Bypass -File .\build.ps1` -> `dist\AiSync.exe`
