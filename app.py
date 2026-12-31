@@ -45,7 +45,7 @@ class AiSyncApp:
 
         self.var_agy_dir = tk.StringVar()
         self.var_t3_dir = tk.StringVar()
-        self.var_machine = tk.StringVar(value=self.cfg.get("machine") or socket.gethostname())
+        self.var_machine = tk.StringVar(value=self.cfg.get("machine") or core.default_machine_name())
         self.var_local_stats = tk.StringVar(value="正在检测本机 Antigravity 与 T3 Code 目录...")
         self.var_ip_hint = tk.StringVar(value="")
 
@@ -118,7 +118,9 @@ class AiSyncApp:
         row3 = ttk.Frame(lf_local)
         row3.pack(fill="x", pady=(6, 0))
         ttk.Button(row3, text="扫描残留", command=self._scan_orphans).pack(side="left", padx=(0, 6))
-        ttk.Button(row3, text="清理已删除会话", command=self._cleanup_local).pack(side="left", padx=(0, 12))
+        ttk.Button(row3, text="清理已删除会话", command=self._cleanup_local).pack(side="left", padx=(0, 6))
+        self.btn_toggle_agy = ttk.Button(row3, text="停止 Antigravity", command=self._toggle_antigravity)
+        self.btn_toggle_agy.pack(side="left", padx=(0, 12))
         ttk.Label(row3, textvariable=self.var_orphan_summary, foreground="#555555").pack(side="left", fill="x", expand=True)
 
         # --- 2. LAN / Tailscale direct sync ---
@@ -292,6 +294,7 @@ class AiSyncApp:
             self.var_t3_dir.set(str_t3_dirs[0])
 
         self._refresh_local_stats()
+        self._refresh_agy_status()
 
         ips = core.get_local_ips()
         parts = []
@@ -307,12 +310,14 @@ class AiSyncApp:
         if chosen:
             self.var_agy_dir.set(chosen)
             self._refresh_local_stats()
+        self._refresh_agy_status()
 
     def _browse_t3_dir(self) -> None:
         chosen = filedialog.askdirectory(title="选择 T3 Code 数据目录（如 ~/.t3）")
         if chosen:
             self.var_t3_dir.set(chosen)
             self._refresh_local_stats()
+        self._refresh_agy_status()
 
     def _refresh_local_stats(self) -> None:
         parts = []
@@ -358,7 +363,38 @@ class AiSyncApp:
         core.BACKUP_ROOT.mkdir(parents=True, exist_ok=True)
         open_in_file_manager(core.BACKUP_ROOT)
 
+    def _refresh_agy_status(self) -> None:
+        running = core.is_antigravity_running()
+        if running:
+            self.btn_toggle_agy.configure(text="停止 Antigravity")
+        else:
+            self.btn_toggle_agy.configure(text="启动 Antigravity")
+
+    def _toggle_antigravity(self) -> None:
+        running = core.is_antigravity_running()
+        if running:
+            ok = messagebox.askyesno(
+                "确认停止 Antigravity",
+                f"检测到 Antigravity 正在运行（{', '.join(running)}）。\n\n"
+                "停止后才可安全执行「清理已删除会话」或镜像覆盖同步。\n确定立即停止吗？",
+            )
+            if not ok:
+                return
+
+            def task() -> None:
+                core.stop_antigravity(log=self.log)
+                self.root.after(0, self._refresh_agy_status)
+
+            self._run_bg(task)
+        else:
+            def task() -> None:
+                core.start_antigravity(log=self.log)
+                self.root.after(500, self._refresh_agy_status)
+
+            self._run_bg(task)
+
     def _scan_orphans(self) -> None:
+        self._refresh_agy_status()
         try:
             agy_dir = self._get_agy_dir()
         except Exception as exc:

@@ -1379,6 +1379,21 @@ def load_config() -> dict:
     return {}
 
 
+def default_machine_name(t3_dir: Path | None = None) -> str:
+    """Prefer explicit T3 environmentName if present, otherwise OS hostname."""
+    td = t3_dir or default_t3_dir()
+    settings_path = td / "userdata" / "settings.json"
+    if settings_path.exists():
+        try:
+            data = json.loads(settings_path.read_text(encoding="utf-8"))
+            env_name = str(data.get("environmentName") or "").strip()
+            if env_name:
+                return env_name
+        except Exception:
+            pass
+    return socket.gethostname()
+
+
 def save_config(cfg: dict) -> None:
     try:
         CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -1978,6 +1993,59 @@ def _restore_t3_dir(
     return res
 
 
+def _linux_agy_daemon_unit() -> Path:
+    return Path.home() / ".config" / "systemd" / "user" / "antigravity-cli-daemon.service"
+
+
+def _is_linux_agy_daemon_active() -> bool:
+    if not sys.platform.startswith("linux") or not shutil.which("systemctl"):
+        return False
+    if not _linux_agy_daemon_unit().exists():
+        return False
+    try:
+        r = subprocess.run(
+            ["systemctl", "--user", "is-active", "antigravity-cli-daemon.service"],
+            capture_output=True, text=True, timeout=4,
+        )
+        return r.returncode == 0 and r.stdout.strip() == "active"
+    except Exception:
+        return False
+
+
+def _find_posix_agy_pids() -> list[tuple[int, str]]:
+    """Return [(pid, label)] of running Antigravity/agy/language_server processes (excluding self)."""
+    my_pid = os.getpid()
+    found: dict[int, str] = {}
+    patterns = ("Antigravity", "language_server", "agy") if sys.platform == "darwin" else ("antigravity", "language_server", "agy")
+    for pattern in patterns:
+        flags = ["-fl", pattern] if sys.platform == "darwin" else ["-afl", pattern]
+        res = subprocess.run(["pgrep", *flags], capture_output=True, text=True, errors="replace")
+        if res.returncode != 0:
+            continue
+        for line in res.stdout.splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) != 2:
+                continue
+            try:
+                pid = int(parts[0])
+            except ValueError:
+                continue
+            if pid == my_pid:
+                continue
+            cmd = parts[1]
+            low = cmd.lower()
+            if any(skip in low for skip in ("antigravitysync", "aisync", "ai-sync", "pgrep", "systemd", "mcp-server")):
+                continue
+            exe_token = cmd.split()[0]
+            exe_name = Path(exe_token).name.lower()
+            if pattern == "agy" and exe_name not in ("agy", "agy-cli"):
+                continue
+            if pattern in ("antigravity", "Antigravity") and "antigravity" not in exe_name and "antigravity.app" not in low:
+                continue
+            found[pid] = exe_name or pattern
+    return sorted(found.items())
+
+
 def is_antigravity_running() -> list[str]:
     if os.name == "nt":
         res = subprocess.run(
@@ -1992,19 +2060,147 @@ def is_antigravity_running() -> list[str]:
                 hits.append(line.split(",")[0].strip('"'))
         return sorted(set(hits))
     if sys.platform == "darwin" or sys.platform.startswith("linux"):
-        hits = []
-        patterns = ("Antigravity", "language_server", "/agy ") if sys.platform == "darwin" else ("antigravity", "language_server", "/agy ")
-        for pattern in patterns:
-            flags = ["-fl", pattern] if sys.platform == "darwin" else ["-afl", pattern]
-            res = subprocess.run(["pgrep", *flags], capture_output=True, text=True, errors="replace")
-            if res.returncode == 0:
-                for line in res.stdout.splitlines():
-                    parts = line.strip().split(None, 1)
-                    if len(parts) == 2 and "antigravitysync" not in parts[1].lower() and "aisync" not in parts[1].lower() and "pgrep" not in parts[1].lower():
-                        hits.append("agy" if pattern == "/agy " else pattern)
-                        break
-        return sorted(set(hits))
+        labels = [lbl for _, lbl in _find_posix_agy_pids()]
+        if _is_linux_agy_daemon_active():
+            labels.append("antigravity-cli-daemon")
+        return sorted(set(labels))
     return []
+
+
+def stop_antigravity(log: LogFn | None = None) -> str:
+    """Stop running Antigravity IDE / CLI daemon cleanly across Windows, macOS, and Linux."""
+    if os.name == "nt":
+        stopped = []
+        for img in ("Antigravity.exe", "agy.exe"):
+            r = subprocess.run(
+                ["taskkill", "/IM", img, "/T", "/F"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            if r.returncode == 0:
+                stopped.append(img)
+        # Also terminate language_server_*.exe if lingering
+        subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-Process | Where-Object { $_.ProcessName -like 'language_server*' } | Stop-Process -Force -ErrorAction SilentlyContinue"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        msg = f"已停止 Antigravity 进程（{', '.join(stopped)}）" if stopped else "未发现运行中的 Antigravity 进程"
+        if log:
+            log(msg)
+        return msg
+
+    actions: list[str] = []
+    if sys.platform == "darwin":
+        try:
+            subprocess.run(["osascript", "-e", 'tell application "Antigravity" to quit'], capture_output=True, timeout=5)
+            actions.append("Antigravity.app")
+        except Exception:
+            pass
+    elif sys.platform.startswith("linux") and _linux_agy_daemon_unit().exists() and shutil.which("systemctl"):
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, timeout=5)
+        r = subprocess.run(
+            ["systemctl", "--user", "stop", "antigravity-cli-daemon.service"],
+            capture_output=True, text=True, timeout=20,
+        )
+        if r.returncode == 0:
+            actions.append("antigravity-cli-daemon.service")
+
+    import signal
+    import time
+    for _ in range(10):
+        pids = _find_posix_agy_pids()
+        if not pids and not _is_linux_agy_daemon_active():
+            break
+        for pid, lbl in pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                actions.append(lbl)
+            except OSError:
+                pass
+        time.sleep(0.5)
+
+    # Final SIGKILL fallback only for lingering non-daemon processes
+    for pid, lbl in _find_posix_agy_pids():
+        try:
+            os.kill(pid, signal.SIGKILL)
+            actions.append(lbl)
+        except OSError:
+            pass
+
+    msg = f"已停止 Antigravity（{', '.join(sorted(set(actions)))}）" if actions else "Antigravity 当前未在运行"
+    if log:
+        log(msg)
+    return msg
+
+
+def start_antigravity(log: LogFn | None = None) -> str:
+    """Start Antigravity IDE or CLI daemon across Windows, macOS, and Linux."""
+    if os.name == "nt":
+        candidates = [
+            shutil.which("antigravity"),
+            str(Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Antigravity" / "Antigravity.exe"),
+            str(Path(os.environ.get("ProgramFiles", "")) / "Antigravity" / "Antigravity.exe"),
+            str(Path.home() / "scoop" / "apps" / "antigravity" / "current" / "Antigravity.exe"),
+        ]
+        exe = next((c for c in candidates if c and Path(c).exists()), "")
+        if not exe:
+            raise RuntimeError("未在本机找到 Antigravity.exe，请手动启动 Antigravity。")
+        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        subprocess.Popen([exe], creationflags=flags)
+        msg = f"已启动 Antigravity：{exe}"
+        if log:
+            log(msg)
+        return msg
+
+    if sys.platform == "darwin":
+        if Path("/Applications/Antigravity.app").exists():
+            subprocess.Popen(["open", "-a", "Antigravity"])
+            msg = "已启动 /Applications/Antigravity.app"
+            if log:
+                log(msg)
+            return msg
+        agy_bin = shutil.which("agy") or str(Path.home() / ".local" / "bin" / "agy")
+        if Path(agy_bin).exists():
+            subprocess.Popen([agy_bin, "remote-control", "serve"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            msg = f"已启动 Antigravity CLI 服务：{agy_bin}"
+            if log:
+                log(msg)
+            return msg
+        raise RuntimeError("未找到 Antigravity.app 或 agy 命令，请手动启动。")
+
+    # Linux
+    if _linux_agy_daemon_unit().exists() and shutil.which("systemctl"):
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, timeout=5)
+        r = subprocess.run(
+            ["systemctl", "--user", "start", "antigravity-cli-daemon.service"],
+            capture_output=True, text=True, timeout=15,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"启动 antigravity-cli-daemon.service 失败：{r.stderr.strip() or r.stdout.strip()}")
+        msg = "已启动 antigravity-cli-daemon.service"
+        if log:
+            log(msg)
+        return msg
+
+    desktop_bin = shutil.which("antigravity")
+    if desktop_bin:
+        subprocess.Popen([desktop_bin], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        msg = f"已启动 Antigravity：{desktop_bin}"
+        if log:
+            log(msg)
+        return msg
+
+    agy_bin = shutil.which("agy") or str(Path.home() / ".local" / "bin" / "agy")
+    if Path(agy_bin).exists():
+        subprocess.Popen([agy_bin, "remote-control", "serve"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        msg = f"已启动 Antigravity CLI 服务：{agy_bin}"
+        if log:
+            log(msg)
+        return msg
+
+    raise RuntimeError("未找到 Antigravity 可执行文件或 systemd 服务，请手动启动。")
 
 
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")

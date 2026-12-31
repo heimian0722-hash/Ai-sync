@@ -260,6 +260,33 @@ class AiSyncTests(unittest.TestCase):
             self.assertEqual(tr["command"], "/usr/bin/node")
             self.assertEqual(tr["args"][0], "/usr/lib/node_modules/mcp-gemini-app/cli.js")
 
+    def test_default_machine_name_prefers_t3_env_name(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t3_dir = _make_t3_dir(Path(tmp) / ".t3")
+            s_path = t3_dir / "userdata" / "settings.json"
+            data = json.loads(s_path.read_text(encoding="utf-8"))
+            data["environmentName"] = "Oracle-arm"
+            s_path.write_text(json.dumps(data), encoding="utf-8")
+            self.assertEqual(core.default_machine_name(t3_dir), "Oracle-arm")
+
+    def test_start_stop_antigravity_linux_systemd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            unit = Path(tmp) / "antigravity-cli-daemon.service"
+            unit.write_text("[Unit]\n", encoding="utf-8")
+            with mock.patch.object(core.sys, "platform", "linux"), \
+                 mock.patch.object(core, "_linux_agy_daemon_unit", return_value=unit), \
+                 mock.patch.object(core, "_find_posix_agy_pids", return_value=[]), \
+                 mock.patch.object(core, "_is_linux_agy_daemon_active", return_value=False), \
+                 mock.patch("shutil.which", return_value="/usr/bin/systemctl"), \
+                 mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout="", stderr="")) as mrun:
+                stop_msg = core.stop_antigravity()
+                start_msg = core.start_antigravity()
+                self.assertIn("antigravity-cli-daemon.service", stop_msg)
+                self.assertIn("antigravity-cli-daemon.service", start_msg)
+                cmds = [c.args[0] for c in mrun.call_args_list]
+                self.assertIn(["systemctl", "--user", "stop", "antigravity-cli-daemon.service"], cmds)
+                self.assertIn(["systemctl", "--user", "start", "antigravity-cli-daemon.service"], cmds)
+
 
 if __name__ == "__main__":
     unittest.main()
