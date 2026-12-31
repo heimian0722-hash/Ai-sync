@@ -1,8 +1,8 @@
 # UTF-8
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 0, 5, 0),
-    prodvers=(1, 0, 5, 0),
+    filevers=(1, 0, 6, 0),
+    prodvers=(1, 0, 6, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -18,12 +18,12 @@ VSVersionInfo(
           [
             StringStruct('CompanyName', 'Ai Sync'),
             StringStruct('FileDescription', 'Ai Sync - Antigravity, T3 Code, OpenCode & Skills Sync Tool'),
-            StringStruct('FileVersion', '1.0.5.0'),
+            StringStruct('FileVersion', '1.0.6.0'),
             StringStruct('InternalName', 'AiSync'),
             StringStruct('LegalCopyright', 'Ai Sync'),
             StringStruct('OriginalFilename', 'AiSync.exe'),
             StringStruct('ProductName', 'Ai Sync'),
-            StringStruct('ProductVersion', '1.0.5.0'),
+            StringStruct('ProductVersion', '1.0.6.0'),
           ]
         )
       ]
