@@ -53,8 +53,13 @@ if command -v dpkg-deb >/dev/null 2>&1; then
       ;;
   esac
 
-  PKG_VER="${AISYNC_VERSION:-1.0.5}"
-  PKG_VER="${PKG_VER#v}"
+  if [ -n "${AISYNC_VERSION:-}" ]; then
+    PKG_VER="${AISYNC_VERSION#v}"
+  elif [ -f "$ROOT/version_info.txt" ]; then
+    PKG_VER="$("$PYTHON_BIN" -c "import re, pathlib; m=re.search(r\"ProductVersion'\\s*,\\s*'([0-9]+\\.[0-9]+\\.[0-9]+)\", pathlib.Path('$ROOT/version_info.txt').read_text(encoding='utf-8')); print(m.group(1) if m else '1.0.5')")"
+  else
+    PKG_VER="1.0.5"
+  fi
   STAGE="$ROOT/dist/deb_stage"
   DEB_OUT="$ROOT/dist/AiSync-linux-${ASSET_ARCH}.deb"
 
@@ -110,7 +115,7 @@ Priority: optional
 Architecture: ${DEB_ARCH}
 Installed-Size: ${INSTALLED_KB}
 Maintainer: heimian0722-hash
-Depends: libc6
+Depends: libc6, libx11-6, libfontconfig1, libxft2
 Homepage: https://github.com/heimian0722-hash/Ai-sync
 Description: Cross-platform AI data sync tool for Antigravity, T3 Code, OpenCode, Skills & MCP
  Lightweight GUI tool to sync Antigravity, T3 Code, OpenCode, Skills, MCP, and SSH configs over LAN/Tailscale or zip bundles.

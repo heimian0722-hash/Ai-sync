@@ -52,7 +52,7 @@ jobs:
           sudo apt-get install -y python3-tk binutils dpkg
           python -c "import tkinter; print('tkinter OK')"
           chmod +x build_linux.sh
-          AISYNC_VERSION="1.0.5" ./build_linux.sh
+          ./build_linux.sh
           cp dist/AiSync-linux-x86_64.deb AiSync-linux-x86_64.deb
           dpkg-deb -I AiSync-linux-x86_64.deb
       - uses: actions/upload-artifact@v4
@@ -75,7 +75,7 @@ jobs:
           sudo apt-get install -y python3-tk binutils file dpkg
           python -c "import tkinter; print('tkinter OK')"
           chmod +x build_linux.sh
-          AISYNC_VERSION="1.0.5" ./build_linux.sh
+          ./build_linux.sh
           cp dist/AiSync-linux-arm64.deb AiSync-linux-arm64.deb
           dpkg-deb -I AiSync-linux-arm64.deb
       - uses: actions/upload-artifact@v4

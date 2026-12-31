@@ -110,7 +110,8 @@ jobs:
             ## Ai Sync 多平台安装包下载
 
             - **Windows (x86_64)**：`AiSync-windows-x86_64.exe`（直接双击运行）
-            - **macOS (`AiSync.app`)**：`AiSync-macOS.dmg`（打开后拖入「应用程序」；如遇未签名拦截可运行 `xattr -dr com.apple.quarantine /Applications/AiSync.app`）
+            - **macOS Apple Silicon (`arm64`, macOS 14+)**：`AiSync-macOS-arm64.dmg`（打开后拖入「应用程序」；如遇未签名拦截可运行 `xattr -dr com.apple.quarantine /Applications/AiSync.app`）
+            - **macOS Intel (`x86_64`, macOS 14+)**：`AiSync-macOS-x86_64.dmg`（打开后拖入「应用程序」；如遇未签名拦截可运行 `xattr -dr com.apple.quarantine /Applications/AiSync.app`）
             - **Linux (x86_64, Debian/Ubuntu)**：`AiSync-linux-x86_64.deb`（执行 `sudo apt install ./AiSync-linux-x86_64.deb`，安装后可通过桌面图标或 `ai-sync` 启动）
             - **Linux (ARM64 / aarch64, Debian/Ubuntu)**：`AiSync-linux-arm64.deb`（执行 `sudo apt install ./AiSync-linux-arm64.deb`，安装后可通过桌面图标或 `ai-sync` 启动）
 
@@ -126,25 +127,38 @@ jobs:
 
   publish-macos-asset:
     needs: publish-release
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Check tkinter & build AiSync-macOS.dmg
+      - name: Check tkinter & build AiSync-macOS-${{ matrix.arch }}.dmg
         run: |
+          uname -m
+          sw_vers
           python -c "import tkinter; print('tkinter OK')"
           python -m unittest discover -s tests -v
           python -m pip install --upgrade pip pyinstaller
           pyinstaller --noconfirm --clean --windowed --add-data "assets/ai-sync.png:assets" --name "AiSync" app.py
+          file dist/AiSync.app/Contents/MacOS/AiSync
           mkdir -p dmg_stage
           cp -R dist/AiSync.app dmg_stage/
           ln -s /Applications dmg_stage/Applications
-          hdiutil create -volname "Ai Sync" -srcfolder dmg_stage -ov -format UDZO AiSync-macOS.dmg
-          ls -lh AiSync-macOS.dmg
-      - name: Attach AiSync-macOS.dmg to Release
+          hdiutil create -volname "Ai Sync" -srcfolder dmg_stage -ov -format UDZO "AiSync-macOS-${{ matrix.arch }}.dmg"
+          ls -lh "AiSync-macOS-${{ matrix.arch }}.dmg"
+      - name: Attach AiSync-macOS-${{ matrix.arch }}.dmg to Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
-          files: AiSync-macOS.dmg
+          files: AiSync-macOS-${{ matrix.arch }}.dmg

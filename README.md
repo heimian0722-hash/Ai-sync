@@ -29,13 +29,14 @@
 
 前往本仓库 **[Releases 页面](https://github.com/heimian0722-hash/Ai-sync/releases)** 直接下载对应系统安装包（免解压）：
 - **Windows (x86_64)**：`AiSync-windows-x86_64.exe`
-- **macOS**：`AiSync-macOS.dmg`（打开后将 `AiSync.app` 拖入「应用程序」）
+- **macOS Apple Silicon (`arm64`, macOS 14+)**：`AiSync-macOS-arm64.dmg`（打开后将 `AiSync.app` 拖入「应用程序」）
+- **macOS Intel (`x86_64`, macOS 14+)**：`AiSync-macOS-x86_64.dmg`（打开后将 `AiSync.app` 拖入「应用程序」）
 - **Linux (x86_64, Debian/Ubuntu)**：`AiSync-linux-x86_64.deb`（`sudo apt install ./AiSync-linux-x86_64.deb`）
 - **Linux (ARM64 / aarch64, Debian/Ubuntu)**：`AiSync-linux-arm64.deb`（`sudo apt install ./AiSync-linux-arm64.deb`）
 
 ## 打包构建
 
 - **Windows**：`powershell -ExecutionPolicy Bypass -File .\build.ps1` -> `dist\AiSync.exe`
-- **macOS**：`chmod +x build_mac.sh && ./build_mac.sh` -> `dist/AiSync.app` 与 `dist/AiSync-macOS.dmg`
+- **macOS**：`chmod +x build_mac.sh && ./build_mac.sh` -> `dist/AiSync.app` 与 `dist/AiSync-macOS-arm64.dmg` / `dist/AiSync-macOS-x86_64.dmg`（目标 `MACOSX_DEPLOYMENT_TARGET=14.0`）
 - **Linux (x86_64 / ARM64)**：`chmod +x build_linux.sh && ./build_linux.sh` -> `dist/AiSync` 与 `dist/AiSync-linux-*.deb`
 - **直接源码运行**：`python3 app.py`

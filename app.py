@@ -548,8 +548,11 @@ class AiSyncApp:
 
             self._run_bg(task)
         else:
+            agy_raw = self.var_agy_dir.get().strip()
+            agy_p = Path(agy_raw).expanduser() if agy_raw else None
+
             def task() -> None:
-                core.start_antigravity(log=self.log)
+                core.start_antigravity(log=self.log, agy_dir=agy_p)
                 self.root.after(500, self._refresh_agy_status)
 
             self._run_bg(task)
@@ -632,6 +635,8 @@ class AiSyncApp:
             lines.extend(["", f"以下未勾选软件将被完全跳过（不打包、不覆盖、不检查运行状态）：", f"  ✕ {'、'.join(skipped_sw)}"])
         if self.var_mirror.get() and ("导入" in action_title or "下载" in action_title):
             lines.extend(["", "注意：已勾选「完全镜像覆盖本地」（已自动备份，仅覆盖上述已勾选软件）。"])
+        if os.name != "nt" and extras.get("rules") and ("导入" in action_title or "下载" in action_title):
+            lines.extend(["", "提示：已勾选「全局规则」，若发送端是 Windows，请注意核对 ~/.gemini/GEMINI.md 中的路径与 PowerShell 约束。"])
         if extra_details:
             lines.extend(["", *extra_details])
         return messagebox.askyesno("确认同步范围", "\n".join(lines))

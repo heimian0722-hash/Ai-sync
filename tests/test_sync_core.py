@@ -683,6 +683,69 @@ class AiSyncTests(unittest.TestCase):
             self.assertFalse(srv.is_running)
             srv.stop(wait_timeout=0.5)  # idempotent
 
+    def test_load_config_strips_legacy_agy_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            new_cfg = root / "config.json"
+            legacy_cfg = root / "agy-sync-gui.json"
+            legacy_cfg.write_text(
+                json.dumps({"machine": "Oracle-arm", "agy_dir": "/home/ubuntu/.gemini/antigravity-cli", "port": 47851}),
+                encoding="utf-8",
+            )
+            with mock.patch.object(core, "CONFIG_PATH", new_cfg), \
+                 mock.patch.object(core, "LEGACY_CONFIG_PATH", legacy_cfg):
+                loaded = core.load_config()
+            self.assertEqual(loaded["machine"], "Oracle-arm")
+            self.assertNotIn("agy_dir", loaded)
+
+    def test_merge_summaries_db_rewrites_app_data_dir_and_cleans_wal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote_dir = _make_agy_dir(root / "antigravity-cli", cid="22222222-2222-2222-2222-222222222222", title="CLI Session")
+            local_dir = _make_agy_dir(root / "antigravity", cid="11111111-1111-1111-1111-111111111111", title="App Session")
+            local_db = local_dir / core.SUMMARIES_DB
+            con = sqlite3.connect(local_db)
+            try:
+                con.execute("PRAGMA journal_mode=WAL")
+                con.execute("UPDATE conversation_summaries SET title='App WAL Updated'")
+                con.commit()
+            finally:
+                con.close()
+
+            ins, upd = core.merge_summaries_db(remote_dir / core.SUMMARIES_DB, local_db, target_app_data_dir="antigravity")
+            self.assertEqual((ins, upd), (1, 0))
+            with contextlib.closing(sqlite3.connect(local_db)) as con:
+                rows = dict(con.execute("SELECT conversation_id, app_data_dir FROM conversation_summaries").fetchall())
+                t1 = con.execute(
+                    "SELECT title FROM conversation_summaries WHERE conversation_id='11111111-1111-1111-1111-111111111111'"
+                ).fetchone()[0]
+            self.assertEqual(t1, "App WAL Updated")
+            self.assertEqual(rows["22222222-2222-2222-2222-222222222222"], "antigravity")
+
+    def test_normalize_shell_scripts_posix(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX only")
+        with tempfile.TemporaryDirectory() as tmp:
+            sh = Path(tmp) / "run.sh"
+            sh.write_bytes(b"#!/usr/bin/env bash\r\necho hi\r\n")
+            sh.chmod(0o644)
+            fixed = core._normalize_shell_scripts_posix(Path(tmp))
+            self.assertEqual(fixed, 1)
+            self.assertEqual(sh.read_bytes(), b"#!/usr/bin/env bash\necho hi\n")
+            self.assertEqual(sh.stat().st_mode & 0o777, 0o755)
+
+    def test_start_antigravity_linux_prefers_desktop_when_app_dir_selected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            unit = Path(tmp) / "antigravity-cli-daemon.service"
+            unit.write_text("[Unit]\n", encoding="utf-8")
+            with mock.patch.object(core.sys, "platform", "linux"), \
+                 mock.patch.object(core, "_linux_agy_daemon_unit", return_value=unit), \
+                 mock.patch("shutil.which", side_effect=lambda name: "/usr/bin/antigravity" if name == "antigravity" else "/usr/bin/systemctl"), \
+                 mock.patch("subprocess.Popen") as mpopen:
+                msg = core.start_antigravity(agy_dir=Path("/home/ubuntu/.gemini/antigravity"))
+            self.assertIn("/usr/bin/antigravity", msg)
+            mpopen.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

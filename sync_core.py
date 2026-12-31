@@ -1398,7 +1398,11 @@ def load_config() -> dict:
     for cfg_path in (CONFIG_PATH, LEGACY_CONFIG_PATH):
         try:
             if cfg_path.exists():
-                return json.loads(cfg_path.read_text(encoding="utf-8"))
+                data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if cfg_path == LEGACY_CONFIG_PATH and isinstance(data, dict):
+                    # Do not carry over legacy agy_dir so users aren't pinned to antigravity-cli on App installs.
+                    data.pop("agy_dir", None)
+                return data
         except Exception:
             pass
     return {}
@@ -2884,7 +2888,7 @@ def stop_antigravity(log: LogFn | None = None) -> str:
     return msg
 
 
-def start_antigravity(log: LogFn | None = None) -> str:
+def start_antigravity(log: LogFn | None = None, agy_dir: Path | None = None) -> str:
     """Start Antigravity IDE or CLI daemon across Windows, macOS, and Linux."""
     if os.name == "nt":
         candidates = [
@@ -2920,6 +2924,16 @@ def start_antigravity(log: LogFn | None = None) -> str:
         raise RuntimeError("未找到 Antigravity.app 或 agy 命令，请手动启动。")
 
     # Linux
+    prefer_desktop = agy_dir is not None and agy_dir.name != "antigravity-cli"
+    if prefer_desktop:
+        desktop_bin = shutil.which("antigravity")
+        if desktop_bin:
+            subprocess.Popen([desktop_bin], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            msg = f"已启动 Antigravity：{desktop_bin}"
+            if log:
+                log(msg)
+            return msg
+
     if _linux_agy_daemon_unit().exists() and shutil.which("systemctl"):
         subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, timeout=5)
         r = subprocess.run(
@@ -3459,14 +3473,64 @@ def backup_local_state(agy_dir: Path) -> Path:
     return dst_root
 
 
-def merge_summaries_db(remote_db: Path, local_db: Path) -> tuple[int, int]:
+def _normalize_shell_scripts_posix(scripts_dir: Path) -> int:
+    """Convert CRLF line endings to LF and mark *.sh scripts executable on POSIX."""
+    if os.name == "nt" or not scripts_dir.exists():
+        return 0
+    changed = 0
+    for p in scripts_dir.rglob("*.sh"):
+        if not p.is_file() or _is_link_or_junction(p):
+            continue
+        try:
+            raw = p.read_bytes()
+            if b"\r\n" in raw:
+                p.write_bytes(raw.replace(b"\r\n", b"\n"))
+            os.chmod(p, 0o755)
+            changed += 1
+        except OSError:
+            pass
+    return changed
+
+
+def _checkpoint_and_clean_wal(db_path: Path) -> None:
+    """Flush SQLite WAL safely into db_path and remove leftover sidecar files."""
+    if not db_path.exists():
+        return
+    try:
+        with contextlib.closing(sqlite3.connect(db_path, timeout=30)) as con:
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.Error:
+        pass
+    for suffix in ("-wal", "-shm", "-journal"):
+        side = db_path.with_name(db_path.name + suffix)
+        if side.exists():
+            try:
+                side.unlink()
+            except OSError:
+                pass
+
+
+def merge_summaries_db(remote_db: Path, local_db: Path, target_app_data_dir: str | None = None) -> tuple[int, int]:
     if not local_db.exists():
         local_db.parent.mkdir(parents=True, exist_ok=True)
+        for suffix in ("-wal", "-shm", "-journal"):
+            side = local_db.with_name(local_db.name + suffix)
+            if side.exists():
+                try:
+                    side.unlink()
+                except OSError:
+                    pass
         shutil.copy2(remote_db, local_db)
         with contextlib.closing(sqlite3.connect(local_db)) as con:
+            if target_app_data_dir:
+                cols = {r[1] for r in con.execute("PRAGMA table_info(conversation_summaries)").fetchall()}
+                if "app_data_dir" in cols:
+                    con.execute("UPDATE conversation_summaries SET app_data_dir = ?", (target_app_data_dir,))
+                    con.commit()
             cnt = con.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0]
         return cnt, 0
 
+    _checkpoint_and_clean_wal(local_db)
     inserted = 0
     updated = 0
     with contextlib.closing(sqlite3.connect(local_db, timeout=30)) as l_con, contextlib.closing(
@@ -3481,6 +3545,7 @@ def merge_summaries_db(remote_db: Path, local_db: Path) -> tuple[int, int]:
 
         idx_id = common_cols.index("conversation_id")
         idx_mtime = common_cols.index("last_modified_time")
+        idx_app_dir = common_cols.index("app_data_dir") if "app_data_dir" in common_cols else -1
 
         local_times = dict(
             l_con.execute("SELECT conversation_id, last_modified_time FROM conversation_summaries").fetchall()
@@ -3488,6 +3553,10 @@ def merge_summaries_db(remote_db: Path, local_db: Path) -> tuple[int, int]:
         for row in r_con.execute(f"SELECT {col_list} FROM conversation_summaries").fetchall():
             cid = row[idx_id]
             r_time = str(row[idx_mtime] or "")
+            if target_app_data_dir and idx_app_dir >= 0:
+                row = list(row)
+                row[idx_app_dir] = target_app_data_dir
+                row = tuple(row)
             if cid not in local_times:
                 l_con.execute(f"INSERT INTO conversation_summaries ({col_list}) VALUES ({placeholders})", row)
                 inserted += 1
@@ -3518,6 +3587,7 @@ def merge_summaries_db(remote_db: Path, local_db: Path) -> tuple[int, int]:
                 pass
 
         l_con.commit()
+    _checkpoint_and_clean_wal(local_db)
     return inserted, updated
 
 
@@ -3723,6 +3793,10 @@ def apply_bundle(
                             side.unlink()
                     shutil.copy2(remote_sum, local_sum)
                     with contextlib.closing(sqlite3.connect(local_sum)) as con:
+                        cols = {r[1] for r in con.execute("PRAGMA table_info(conversation_summaries)").fetchall()}
+                        if "app_data_dir" in cols:
+                            con.execute("UPDATE conversation_summaries SET app_data_dir = ?", (agy_dir.name,))
+                            con.commit()
                         stats["summary_inserted"] = con.execute("SELECT COUNT(*) FROM conversation_summaries").fetchone()[0]
                         stats["summary_updated"] = 0
             else:
@@ -3753,7 +3827,7 @@ def apply_bundle(
 
                 remote_sum = extract_dir / SUMMARIES_DB
                 if remote_sum.exists():
-                    ins, upd = merge_summaries_db(remote_sum, agy_dir / SUMMARIES_DB)
+                    ins, upd = merge_summaries_db(remote_sum, agy_dir / SUMMARIES_DB, target_app_data_dir=agy_dir.name)
                     stats["summary_inserted"] = ins
                     stats["summary_updated"] = upd
 
@@ -3892,6 +3966,10 @@ def apply_bundle(
                 except OSError as exc:
                     skipped_errors.append(f"{host_path}: {exc}")
 
+        if "scripts" in applied_extras and os.name != "nt":
+            sh_fixed = _normalize_shell_scripts_posix(EXTRA_ITEMS["scripts"][1])
+            if log and sh_fixed:
+                log(f"[POSIX 脚本适配] 已修正 {sh_fixed} 个 .sh 脚本为 LF 换行并添加可执行权限。")
         if "hooks" in applied_extras:
             _rewrite_home_in_text_file(EXTRA_ITEMS["hooks"][1], source_home, target_home)
         if "codex_auth" in applied_extras and os.name != "nt":
@@ -3969,6 +4047,24 @@ def apply_bundle(
             f"{mode_lbl}完成：AGY 会话库 {stats['conv_written']}，标题注解 {stats['ann_written']}，"
             f"附件 {stats['brain_written']}，索引新增/总数 {stats.get('summary_inserted', 0)} / 更新 {stats.get('summary_updated', 0)}{t3_str}{oc_str}{extra_str}{prune_str}。"
         )
+    rules_platform_warning = ""
+    if "rules" in applied_extras and os.name != "nt":
+        rules_path = EXTRA_ITEMS["rules"][1]
+        src_is_win = bool(source_home and re.match(r"^[A-Za-z]:", source_home.strip()))
+        has_win_rules = False
+        if rules_path.exists():
+            try:
+                rtxt = rules_path.read_text(encoding="utf-8", errors="replace")
+                has_win_rules = any(tok in rtxt for tok in ("PowerShell 5.1", "C:\\", "scoop\\apps"))
+            except OSError:
+                pass
+        if src_is_win or has_win_rules:
+            rules_platform_warning = (
+                f"已从 Windows 同步全局规则到 {rules_path}，其中可能包含 PowerShell 或 Windows 路径约束，请按当前系统核对调整。"
+            )
+            if log:
+                log(f"[跨平台提醒] {rules_platform_warning}")
+            stats["manual_logs"].append(rules_platform_warning)
     if applied_extras or missing_runtimes or missing_plugins or rewritten_mcp_files or daemon_dropin_updated:
         checklist_path, manual_logs, manual_commands = _write_migration_checklist(
             agy_dir,
@@ -3989,6 +4085,8 @@ def apply_bundle(
             oc_stats=oc_restore_stats,
         )
         stats["checklist_path"] = str(checklist_path)
+        if rules_platform_warning and rules_platform_warning not in manual_logs:
+            manual_logs = [rules_platform_warning, *manual_logs]
         stats["manual_logs"] = manual_logs
         stats["manual_commands"] = manual_commands
     if not applied_extras and log:
