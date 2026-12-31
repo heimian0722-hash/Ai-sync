@@ -46,19 +46,19 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Install tkinter & build AiSync-linux-x86_64
+      - name: Install tkinter & build AiSync-linux-x86_64.deb
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-tk binutils
+          sudo apt-get install -y python3-tk binutils dpkg
           python -c "import tkinter; print('tkinter OK')"
-          python -m pip install --upgrade pip pyinstaller
-          pyinstaller --noconfirm --clean --onefile --windowed --name "AiSync" app.py
-          cp dist/AiSync AiSync-linux-x86_64
-          chmod +x AiSync-linux-x86_64
+          chmod +x build_linux.sh
+          AISYNC_VERSION="1.0.2" ./build_linux.sh
+          cp dist/AiSync-linux-x86_64.deb AiSync-linux-x86_64.deb
+          dpkg-deb -I AiSync-linux-x86_64.deb
       - uses: actions/upload-artifact@v4
         with:
-          name: AiSync-linux-x86_64
-          path: AiSync-linux-x86_64
+          name: AiSync-linux-x86_64.deb
+          path: AiSync-linux-x86_64.deb
           retention-days: 30
 
   build-linux-arm64:
@@ -69,18 +69,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Install tkinter & build AiSync-linux-arm64
+      - name: Install tkinter & build AiSync-linux-arm64.deb
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-tk binutils file
+          sudo apt-get install -y python3-tk binutils file dpkg
           python -c "import tkinter; print('tkinter OK')"
-          python -m pip install --upgrade pip pyinstaller
-          pyinstaller --noconfirm --clean --onefile --windowed --name "AiSync" app.py
-          cp dist/AiSync AiSync-linux-arm64
-          chmod +x AiSync-linux-arm64
-          file AiSync-linux-arm64
+          chmod +x build_linux.sh
+          AISYNC_VERSION="1.0.2" ./build_linux.sh
+          cp dist/AiSync-linux-arm64.deb AiSync-linux-arm64.deb
+          dpkg-deb -I AiSync-linux-arm64.deb
       - uses: actions/upload-artifact@v4
         with:
-          name: AiSync-linux-arm64
-          path: AiSync-linux-arm64
+          name: AiSync-linux-arm64.deb
+          path: AiSync-linux-arm64.deb
           retention-days: 30
