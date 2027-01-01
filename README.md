@@ -1,6 +1,6 @@
 # Ai Sync
 
-轻量级跨平台（Windows / macOS / Linux x86_64 & ARM64）AI 数据与开发环境同步工具，支持局域网 / Tailscale 点对点直连传输以及离线 `.zip` 数据包导出 / 导入恢复。
+AI同步 Agent同步 轻量级跨平台（Windows / macOS / Linux x86_64 & ARM64）AI 数据与开发环境同步工具，支持局域网 / Tailscale 点对点直连传输以及离线 `.zip` 数据包导出 / 导入恢复。
 
 ## 支持同步内容
 
