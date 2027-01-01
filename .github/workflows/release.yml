@@ -115,11 +115,12 @@ jobs:
             - **Linux (x86_64, Debian/Ubuntu)**：`AiSync-linux-x86_64.deb`（执行 `sudo apt install ./AiSync-linux-x86_64.deb`，安装后可通过桌面图标或 `ai-sync` 启动）
             - **Linux (ARM64 / aarch64, Debian/Ubuntu)**：`AiSync-linux-arm64.deb`（执行 `sudo apt install ./AiSync-linux-arm64.deb`，安装后可通过桌面图标或 `ai-sync` 启动）
 
-            ### 本版本支持同步内容
-            - **Antigravity**：会话库（SQLite WAL 热备份）、标题/置顶/分组注解、`brain/`、`chapter_titles/`、`media_cas/`、`conversation_summaries.db` 及清理残留
-            - **T3 Code (`~/.t3`)**：`statev2.sqlite`、配置/快捷键、`service.env`、附件、`providers/`、`secrets/`（跳过运行时与日志膨胀）
-            - **OpenCode (`~/.config/opencode` + `~/.local/share/opencode`)**：`opencode.json` / `providers` 模型与 `apiKey`、`opencode.db`（会话、`credential`、`account`、`env_secret`）、`auth.json`、`{env:*}` 环境变量密钥
-            - **换机部署项**：全局规则、Skills (`.gemini` / `.agents`)、MCP 配置（跨平台自动重写路径）、插件目录+启停状态、`scripts`/`codex`/`gitconfig`/`hooks.json`、`~/.ssh`
+            ### 本版本更新日志（v1.0.7）
+            - **全新双主框架界面**：拆分为 **`跨机同步`** 与 **`内部微同步`** 两大顶层标签页（底部 `运行日志` 共用）
+            - **Skill 全 Agent 同步**：支持 `~/.agents/skills`、`Antigravity`、`Claude`、`Codex / T3`、`OpenCode`、`DeepSeek` 6 处目录一键软链/Junction 或覆盖复制（先自动备份），并支持 **只读差异预览**
+            - **全 Agent 残留清理**：补齐 **T3 Code**（按触发器安全顺序清理已删线程/项目 + FTS 重建 + VACUUM）、**OpenCode**（孤儿消息/分片/blob/日志）、以及 **Claude / Codex / DeepSeek**（空会话与日志，自动识别 CLI + 桌面多目录）
+            - **会话跨 Agent 导出与原生导入**：支持 `agy` / `t3` / `opencode` / `claude` / `codex` / `deepseek` 按标题搜索、单条/多选/全部导出精简或完整交接包（`Markdown` / `JSON`），并支持 **一键原生导入到 OpenCode**（`opencode session import`，完整保留原会话标题与项目目录）
+            - **跨平台修复**：Antigravity `transcript.jsonl` 准确区分 `USER_EXPLICIT`/`PLANNER_RESPONSE` 过滤系统噪声（导出体积直降约 2/3）；保留 `Windows` / `macOS (arm64 + Intel x86_64 14+)` / `Linux (x86_64 + arm64)` 全平台构建
           files: |
             artifacts/AiSync-windows-x86_64.exe
             artifacts/AiSync-linux-x86_64.deb

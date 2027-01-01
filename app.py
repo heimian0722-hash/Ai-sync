@@ -13,6 +13,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
+import local_ops
 import sync_core as core
 
 if os.name == "nt":
@@ -152,9 +153,18 @@ class AiSyncApp:
         except Exception:
             pass
 
+        # --- Top-level 2-tab framework: 跨机同步 | 内部微同步 ---
+        self.main_nb = ttk.Notebook(self.root)
+        self.main_nb.pack(fill="x", padx=10, pady=(8, 4))
+
+        tab_cross = ttk.Frame(self.main_nb)
+        tab_local = ttk.Frame(self.main_nb)
+        self.main_nb.add(tab_cross, text="  跨机同步  ")
+        self.main_nb.add(tab_local, text="  内部微同步  ")
+
         # --- 1. Sync scope selection (shared across LAN & offline zip export/import) ---
         lf_scope = ttk.LabelFrame(
-            self.root,
+            tab_cross,
             text="1. 选择本次要同步的软件与环境（局域网直连拉取 / 离线导出 / 离线导入 均严格按此范围执行）",
             padding=9,
         )
@@ -207,7 +217,7 @@ class AiSyncApp:
         )
 
         # --- 2. Local directories & cleanup ---
-        lf_local = ttk.LabelFrame(self.root, text="2. 本机 AI 数据目录与清理", padding=9)
+        lf_local = ttk.LabelFrame(tab_cross, text="2. 本机 AI 数据目录与清理", padding=9)
         lf_local.pack(fill="x", **pad)
 
         row1 = ttk.Frame(lf_local)
@@ -259,7 +269,7 @@ class AiSyncApp:
         ttk.Label(row3, textvariable=self.var_orphan_summary, foreground="#555555").pack(side="left", fill="x", expand=True)
 
         # --- 3. Transfer (LAN / Tailscale + Offline bundle) ---
-        f_tx = ttk.LabelFrame(self.root, text="3. 开始传输或导入导出（仅操作第 1 步已勾选的软件）", padding=9)
+        f_tx = ttk.LabelFrame(tab_cross, text="3. 开始传输或导入导出（仅操作第 1 步已勾选的软件）", padding=9)
         f_tx.pack(fill="x", **pad)
 
         r_s1 = ttk.Frame(f_tx)
@@ -299,7 +309,10 @@ class AiSyncApp:
             variable=self.var_force,
         ).pack(side="left")
 
-        # --- 4. Log ---
+        # --- Tab 2: 内部微同步 (Skill 同步 / 全 Agent 残留清理 / 会话跨 Agent 导出/导入) ---
+        self._build_local_ops_tab(tab_local)
+
+        # --- 4. Log (shared across both tabs) ---
         lf_log = ttk.LabelFrame(self.root, text="运行日志（传输前确认范围；导入后如需手动命令将在此及弹窗中提供复制）", padding=6)
         lf_log.pack(fill="both", expand=True, padx=10, pady=(2, 10))
         self.txt_log = scrolledtext.ScrolledText(lf_log, height=10, font=("Consolas", 9), state="disabled")
@@ -523,6 +536,415 @@ class AiSyncApp:
     def _open_backups(self) -> None:
         core.BACKUP_ROOT.mkdir(parents=True, exist_ok=True)
         open_in_file_manager(core.BACKUP_ROOT)
+
+    def _build_local_ops_tab(self, parent: ttk.Frame) -> None:
+        nb = ttk.Notebook(parent)
+        nb.pack(fill="both", expand=True, padx=8, pady=8)
+
+        # --- Tab 1: Skill 全 Agent 统一同步 ---
+        t_skill = ttk.Frame(nb, padding=10)
+        nb.add(t_skill, text="Skill 全 Agent 同步")
+
+        var_skill_status = tk.StringVar(value="点击刷新查看各 Agent Skill 数量")
+        ttk.Label(t_skill, textvariable=var_skill_status, foreground="#0b5394", justify="left").pack(anchor="w", pady=(0, 8))
+
+        r_src = ttk.Frame(t_skill)
+        r_src.pack(fill="x", pady=4)
+        ttk.Label(r_src, text="权威源目录：", width=14).pack(side="left")
+        var_src_key = tk.StringVar(value="agents")
+        ttk.Combobox(
+            r_src,
+            textvariable=var_src_key,
+            values=[k for k, _ in local_ops.SKILL_AGENT_ORDER],
+            state="readonly",
+            width=14,
+        ).pack(side="left", padx=(0, 10))
+        ttk.Label(r_src, text="同步方式：").pack(side="left")
+        var_skill_mode = tk.StringVar(value="link")
+        ttk.Radiobutton(r_src, text="符号链接/Junction（推荐）", variable=var_skill_mode, value="link").pack(side="left", padx=6)
+        ttk.Radiobutton(r_src, text="覆盖复制（先备份）", variable=var_skill_mode, value="copy").pack(side="left", padx=6)
+
+        lf_tgt = ttk.LabelFrame(t_skill, text="同步目标 Agent（默认取消 Antigravity 防与 ~/.agents/skills 重复）", padding=10)
+        lf_tgt.pack(fill="x", pady=8)
+        tgt_vars: dict[str, tk.BooleanVar] = {}
+        for k, lbl in local_ops.SKILL_AGENT_ORDER:
+            v = tk.BooleanVar(value=(k not in ("agents", "gemini")))
+            tgt_vars[k] = v
+            ttk.Checkbutton(lf_tgt, text=lbl, variable=v).pack(anchor="w", pady=2)
+
+        def _refresh_skills() -> None:
+            info = local_ops.inspect_skill_dirs()
+            lines = [f"{d['label']}: {d['count']} 个" + (f"（链接 {d['links']} 个）" if d["links"] else "") for d in info.values()]
+            var_skill_status.set("  |  ".join(lines[:2]) + "\n" + "  |  ".join(lines[2:]))
+
+        def _do_skill_sync() -> None:
+            src_k = var_src_key.get()
+            targets = [k for k, v in tgt_vars.items() if v.get() and k != src_k]
+            if not targets:
+                messagebox.showinfo("提示", "请勾选至少 1 个与源不同的目标 Agent。")
+                return
+            mode = var_skill_mode.get()
+            ok = messagebox.askyesno(
+                "确认 Skill 同步",
+                f"将从 [{src_k}] 同步到 [{', '.join(targets)}]\n方式：{'符号链接/Junction' if mode == 'link' else '覆盖复制'}\n\n"
+                "若目标存在同名真实目录，会先自动备份到 ~/.ai-sync-backups/。",
+            )
+            if not ok:
+                return
+
+            def task() -> None:
+                st = local_ops.sync_skills_across_agents(src_k, targets, mode=mode, log=self.log)
+                self.root.after(0, _refresh_skills)
+                self.root.after(
+                    0,
+                    lambda: messagebox.showinfo(
+                        "Skill 同步完成",
+                        f"源技能数：{st['source_count']}\n链接：{st['linked']}  |  复制：{st['copied']}  |  "
+                        f"跳过已一致：{st['skipped_same']}  |  已备份旧目录：{st['backed_up']}"
+                        + (f"\n错误：{len(st['errors'])} 项（详见运行日志）" if st["errors"] else ""),
+                    ),
+                )
+
+            self._run_bg(task)
+
+        def _preview_skill_diff() -> None:
+            src_k = var_src_key.get()
+            targets = [k for k, v in tgt_vars.items() if v.get() and k != src_k]
+            if not targets:
+                messagebox.showinfo("提示", "请勾选至少 1 个与源不同的目标 Agent。")
+                return
+            diff = local_ops.preview_skill_diff(src_k, targets)
+            lines = []
+            for tk, info in diff.items():
+                lines.append(
+                    f"[{tk}] 缺失 {len(info['missing'])} 个 | 已链接 {len(info['already_linked'])} 个 | "
+                    f"需覆盖/备份 {len(info['conflict_real'])} 个"
+                )
+                if info["missing"]:
+                    sample = ", ".join(info["missing"][:8])
+                    more = f" 等 {len(info['missing'])} 个" if len(info["missing"]) > 8 else ""
+                    lines.append(f"  + 缺失：{sample}{more}")
+                if info["conflict_real"]:
+                    sample = ", ".join(info["conflict_real"][:8])
+                    lines.append(f"  ! 同名冲突：{sample}")
+            messagebox.showinfo("Skill 差异预览（只读）", "\n".join(lines) or "无差异")
+
+        r_sb = ttk.Frame(t_skill)
+        r_sb.pack(fill="x", pady=(6, 0))
+        ttk.Button(r_sb, text="刷新状态", command=_refresh_skills).pack(side="left", padx=(0, 8))
+        ttk.Button(r_sb, text="预览差异", command=_preview_skill_diff).pack(side="left", padx=(0, 8))
+        ttk.Button(r_sb, text="一键同步选中 Agent", command=_do_skill_sync).pack(side="left")
+
+        # --- Tab 2: 全 Agent 残留清理 ---
+        t_clean = ttk.Frame(nb, padding=10)
+        nb.add(t_clean, text="全 Agent 残留清理")
+
+        var_clean_agy = tk.StringVar(value="Antigravity：未扫描")
+        var_clean_t3 = tk.StringVar(value="T3 Code：未扫描")
+        var_clean_oc = tk.StringVar(value="OpenCode：未扫描")
+        var_clean_claude = tk.StringVar(value="Claude：未扫描")
+        var_clean_codex = tk.StringVar(value="Codex：未扫描")
+        var_clean_ds = tk.StringVar(value="DeepSeek：未扫描")
+
+        def _scan_all() -> None:
+            agy_d = self._get_agy_dir(allow_missing=True)
+            if agy_d.exists():
+                ai = core.find_orphans(agy_d)
+                var_clean_agy.set(
+                    f"Antigravity：残留索引 {len(ai['orphan_summaries'])} / 孤儿子代理 {len(ai['orphan_subagents'])} / "
+                    f"孤儿注解 {len(ai['orphan_anns'])} / 孤儿 brain {len(ai['orphan_brains'])}"
+                )
+            else:
+                var_clean_agy.set("Antigravity：目录不存在")
+
+            ti = local_ops.find_t3_orphans(self._get_t3_dir())
+            if ti.get("exists"):
+                var_clean_t3.set(
+                    f"T3 Code：已删线程(v2) {ti['deleted_threads']} / 已删线程(v1) {ti['legacy_deleted_threads']} / "
+                    f"已删项目 {ti['deleted_projects']}"
+                )
+            else:
+                var_clean_t3.set("T3 Code：未初始化")
+
+            oi = local_ops.find_opencode_orphans(self._get_oc_data_dir())
+            if oi.get("exists"):
+                var_clean_oc.set(
+                    f"OpenCode：孤儿消息 {oi['orphan_messages']} / 分片 {oi['orphan_parts']} / "
+                    f"无引用 blob {oi['orphan_blobs'] + oi['orphan_blobs_v2']} / 日志 {oi['log_files']} 个 ({oi['log_mb']} MB)"
+                )
+            else:
+                var_clean_oc.set("OpenCode：未初始化")
+
+            for ag_key, ag_lbl, ag_var in (
+                ("claude", "Claude", var_clean_claude),
+                ("codex", "Codex", var_clean_codex),
+                ("deepseek", "DeepSeek", var_clean_ds),
+            ):
+                ei = local_ops.find_extra_agent_orphans(ag_key)
+                if ei.get("exists"):
+                    ag_var.set(
+                        f"{ag_lbl}（{len(ei['dirs'])} 个目录）：空会话 {ei['empty_sessions']} 个 / "
+                        f"日志 {ei['log_files']} 个 ({ei['log_mb']} MB)"
+                    )
+                else:
+                    ag_var.set(f"{ag_lbl}：未检测到 CLI/桌面目录")
+
+        def _clean_t3() -> None:
+            t3_d = self._get_t3_dir()
+            info = local_ops.find_t3_orphans(t3_d)
+            if not info.get("exists"):
+                return
+            if info["deleted_threads"] + info["legacy_deleted_threads"] + info["deleted_projects"] == 0:
+                messagebox.showinfo("无需清理", "T3 Code 没有发现已删除残留记录。")
+                return
+            if not messagebox.askyesno(
+                "确认清理 T3 Code",
+                f"将清理已删除线程 {info['deleted_threads']} 个及关联记录、已删除项目 {info['deleted_projects']} 个并执行 VACUUM（先自动备份）。\n确定继续吗？",
+            ):
+                return
+            force = self.var_force.get()
+
+            def task() -> None:
+                res = local_ops.cleanup_t3_orphans(t3_d, force=force, log=self.log)
+                self.root.after(0, _scan_all)
+                self.root.after(
+                    0,
+                    lambda: messagebox.showinfo(
+                        "T3 清理完成",
+                        f"已移除线程 {res['removed_threads']} 个（关联行 {res['removed_rows']} 条）、项目 {res['removed_projects']} 个。",
+                    ),
+                )
+
+            self._run_bg(task)
+
+        def _clean_oc() -> None:
+            oc_d = self._get_oc_data_dir()
+            info = local_ops.find_opencode_orphans(oc_d)
+            total = info["orphan_messages"] + info["orphan_parts"] + info["orphan_blobs"] + info["orphan_blobs_v2"] + info["log_files"]
+            if total == 0:
+                messagebox.showinfo("无需清理", "OpenCode 没有发现孤儿数据或日志膨胀。")
+                return
+            if not messagebox.askyesno(
+                "确认清理 OpenCode",
+                f"将清理孤儿消息 {info['orphan_messages']} / 分片 {info['orphan_parts']} / "
+                f"无引用 blob {info['orphan_blobs'] + info['orphan_blobs_v2']} / 日志 {info['log_files']} 个（先备份数据库）。\n确定继续吗？",
+            ):
+                return
+            force = self.var_force.get()
+
+            def task() -> None:
+                res = local_ops.cleanup_opencode_orphans(oc_d, force=force, log=self.log)
+                self.root.after(0, _scan_all)
+                self.root.after(
+                    0,
+                    lambda: messagebox.showinfo(
+                        "OpenCode 清理完成",
+                        f"已清理消息 {res['removed_messages']} / 分片 {res['removed_parts']} / "
+                        f"blob {res['removed_blobs']} / 日志 {res['removed_logs']} 个。",
+                    ),
+                )
+
+            self._run_bg(task)
+
+        def _make_extra_cleaner(ag_key: str, ag_lbl: str):
+            def _clean_extra() -> None:
+                info = local_ops.find_extra_agent_orphans(ag_key)
+                if not info.get("exists") or (info["empty_sessions"] + info["log_files"]) == 0:
+                    messagebox.showinfo("无需清理", f"{ag_lbl} 没有发现空会话文件或日志残留。")
+                    return
+                if not messagebox.askyesno(
+                    f"确认清理 {ag_lbl}",
+                    f"将清理空会话文件 {info['empty_sessions']} 个、日志 {info['log_files']} 个 ({info['log_mb']} MB)。\n确定继续吗？",
+                ):
+                    return
+
+                def task() -> None:
+                    res = local_ops.cleanup_extra_agent_orphans(ag_key, log=self.log)
+                    self.root.after(0, _scan_all)
+                    self.root.after(
+                        0,
+                        lambda: messagebox.showinfo(
+                            f"{ag_lbl} 清理完成",
+                            f"已清理空会话 {res['removed_empty']} 个 / 日志 {res['removed_logs']} 个。",
+                        ),
+                    )
+
+                self._run_bg(task)
+
+            return _clean_extra
+
+        for lbl_var, clean_fn in (
+            (var_clean_agy, self._cleanup_local),
+            (var_clean_t3, _clean_t3),
+            (var_clean_oc, _clean_oc),
+            (var_clean_claude, _make_extra_cleaner("claude", "Claude")),
+            (var_clean_codex, _make_extra_cleaner("codex", "Codex")),
+            (var_clean_ds, _make_extra_cleaner("deepseek", "DeepSeek")),
+        ):
+            row = ttk.Frame(t_clean)
+            row.pack(fill="x", pady=4)
+            ttk.Label(row, textvariable=lbl_var, justify="left").pack(side="left", fill="x", expand=True)
+            ttk.Button(row, text="清理", width=8, command=clean_fn).pack(side="right")
+
+        ttk.Button(t_clean, text="一键扫描全部 Agent", command=_scan_all).pack(anchor="w", pady=(10, 0))
+
+        # --- Tab 3: 会话跨 Agent 导出 / 原生导入 ---
+        t_exp = ttk.Frame(nb, padding=10)
+        nb.add(t_exp, text="会话跨 Agent 导出/导入")
+
+        r_e1 = ttk.Frame(t_exp)
+        r_e1.pack(fill="x", pady=(0, 4))
+        ttk.Label(r_e1, text="来源 Agent：").pack(side="left")
+        var_exp_agent = tk.StringVar(value="agy")
+        cb_exp = ttk.Combobox(
+            r_e1,
+            textvariable=var_exp_agent,
+            values=["agy", "t3", "opencode", "claude", "codex", "deepseek"],
+            state="readonly",
+            width=11,
+        )
+        cb_exp.pack(side="left", padx=(4, 10))
+        var_exp_mode = tk.StringVar(value="compact")
+        ttk.Radiobutton(r_e1, text="精简（省 token）", variable=var_exp_mode, value="compact").pack(side="left", padx=3)
+        ttk.Radiobutton(r_e1, text="完整", variable=var_exp_mode, value="full").pack(side="left", padx=3)
+        var_exp_fmt = tk.StringVar(value="md")
+        ttk.Radiobutton(r_e1, text="Markdown", variable=var_exp_fmt, value="md").pack(side="left", padx=(8, 3))
+        ttk.Radiobutton(r_e1, text="JSON", variable=var_exp_fmt, value="json").pack(side="left", padx=3)
+
+        r_e2 = ttk.Frame(t_exp)
+        r_e2.pack(fill="x", pady=(0, 4))
+        ttk.Label(r_e2, text="搜索标题：").pack(side="left")
+        var_exp_filter = tk.StringVar()
+        ent_filter = ttk.Entry(r_e2, textvariable=var_exp_filter, width=22)
+        ent_filter.pack(side="left", padx=(2, 12))
+        ttk.Label(r_e2, text="OpenCode 导入目录：").pack(side="left")
+        var_oc_target_dir = tk.StringVar(value=str(Path.home()))
+        ttk.Entry(r_e2, textvariable=var_oc_target_dir).pack(side="left", fill="x", expand=True, padx=(2, 4))
+
+        def _pick_oc_target() -> None:
+            chosen = filedialog.askdirectory(title="选择 OpenCode 会话归属的项目目录")
+            if chosen:
+                var_oc_target_dir.set(chosen)
+
+        ttk.Button(r_e2, text="浏览...", width=6, command=_pick_oc_target).pack(side="left")
+
+        lb = tk.Listbox(t_exp, selectmode="extended", height=10)
+        lb.pack(fill="both", expand=True, pady=4)
+        raw_sessions: list[dict[str, object]] = []
+        session_cache: list[dict[str, object]] = []
+
+        def _render_sessions() -> None:
+            kw = var_exp_filter.get().strip().lower()
+            lb.delete(0, "end")
+            session_cache.clear()
+            for s in raw_sessions:
+                title = str(s["title"])
+                sid = str(s["id"])
+                if kw and kw not in title.lower() and kw not in sid.lower():
+                    continue
+                session_cache.append(s)
+                upd = str(s.get("updated_at") or "")[:19].replace("T", " ")
+                lb.insert("end", f"{title}  [{sid[:8]}]  {upd}")
+
+        def _load_sessions(_e=None) -> None:
+            raw_sessions.clear()
+            ag = var_exp_agent.get()
+            rows = local_ops.list_agent_sessions(
+                ag,
+                agy_dir=self._get_agy_dir(allow_missing=True),
+                t3_dir=self._get_t3_dir(),
+                oc_data_dir=self._get_oc_data_dir(),
+            )
+            raw_sessions.extend(rows)
+            _render_sessions()
+
+        var_exp_filter.trace_add("write", lambda *_a: _render_sessions())
+        cb_exp.bind("<<ComboboxSelected>>", _load_sessions)
+
+        def _do_export(export_all: bool = False) -> None:
+            ids = [str(s["id"]) for s in session_cache] if export_all else [str(session_cache[i]["id"]) for i in lb.curselection()]
+            if not ids:
+                messagebox.showinfo("提示", "请先在列表中选择至少 1 条会话，或点击「导出全部」。")
+                return
+            ag = var_exp_agent.get()
+            mode = var_exp_mode.get()
+            fmt = var_exp_fmt.get()
+            agy_d = self._get_agy_dir(allow_missing=True)
+            t3_d = self._get_t3_dir()
+            oc_d = self._get_oc_data_dir()
+
+            def task() -> None:
+                res = local_ops.export_sessions_handoff(
+                    ag, ids, agy_dir=agy_d, t3_dir=t3_d, oc_data_dir=oc_d, mode=mode, fmt=fmt, log=self.log
+                )
+
+                def _done() -> None:
+                    self.root.clipboard_clear()
+                    self.root.clipboard_append(str(res["resume_prompt"]))
+                    messagebox.showinfo(
+                        "导出完成（已复制交接 Prompt）",
+                        f"已导出 {len(res['files'])} 个文件到：\n{res['out_dir']}\n\n"
+                        f"预估总大小：约 {res['approx_tokens']} tokens\n"
+                        "交接 Prompt 已自动复制到剪贴板，直接粘贴到目标 Agent 即可续聊。",
+                    )
+
+                self.root.after(0, _done)
+
+            self._run_bg(task)
+
+        def _do_import_opencode() -> None:
+            ids = [str(session_cache[i]["id"]) for i in lb.curselection()]
+            if not ids:
+                messagebox.showinfo("提示", "请先在列表中选择至少 1 条会话。")
+                return
+            ag = var_exp_agent.get()
+            mode = var_exp_mode.get()
+            agy_d = self._get_agy_dir(allow_missing=True)
+            t3_d = self._get_t3_dir()
+            oc_d = self._get_oc_data_dir()
+
+            def task() -> None:
+                res = local_ops.import_sessions_to_opencode(
+                    ag,
+                    ids,
+                    agy_dir=agy_d,
+                    t3_dir=t3_d,
+                    oc_data_dir=oc_d,
+                    mode=mode,
+                    directory=var_oc_target_dir.get().strip(),
+                    log=self.log,
+                )
+                self.root.after(
+                    0,
+                    lambda: messagebox.showinfo(
+                        "OpenCode 原生导入完成",
+                        f"成功导入：{res['imported']} 条（保留原会话标题）\n目标目录：{res['directory']}"
+                        + (f"\n失败：{len(res['errors'])} 条（详见运行日志）" if res["errors"] else ""),
+                    ),
+                )
+
+            self._run_bg(task)
+
+        r_eb = ttk.Frame(t_exp)
+        r_eb.pack(fill="x", pady=(4, 0))
+        ttk.Button(r_eb, text="刷新", width=6, command=_load_sessions).pack(side="left", padx=(0, 6))
+        ttk.Button(r_eb, text="全选", width=6, command=lambda: lb.select_set(0, "end")).pack(side="left", padx=(0, 6))
+        ttk.Button(r_eb, text="导入选中到 OpenCode", command=_do_import_opencode).pack(side="left", padx=(0, 6))
+        ttk.Button(r_eb, text="导出选中并复制 Prompt", command=lambda: _do_export(False)).pack(side="left", padx=(0, 6))
+        ttk.Button(r_eb, text="导出全部", command=lambda: _do_export(True)).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            r_eb,
+            text="打开交接目录",
+            command=lambda: (local_ops.HANDOFF_DIR.mkdir(parents=True, exist_ok=True), open_in_file_manager(local_ops.HANDOFF_DIR)),
+        ).pack(side="right")
+
+        def _on_main_tab_changed(_e=None) -> None:
+            if self.main_nb.select() == str(parent):
+                _refresh_skills()
+                _scan_all()
+                _load_sessions()
+
+        self.main_nb.bind("<<NotebookTabChanged>>", _on_main_tab_changed)
 
     def _refresh_agy_status(self) -> None:
         running = core.is_antigravity_running()
