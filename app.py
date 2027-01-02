@@ -153,14 +153,14 @@ class AiSyncApp:
         except Exception:
             pass
 
-        # --- Top-level 2-tab framework: 跨机同步 | 内部微同步 ---
+        # --- Top-level 2-tab framework: 跨机同步 | 本机同步 ---
         self.main_nb = ttk.Notebook(self.root)
         self.main_nb.pack(fill="x", padx=10, pady=(8, 4))
 
         tab_cross = ttk.Frame(self.main_nb)
         tab_local = ttk.Frame(self.main_nb)
         self.main_nb.add(tab_cross, text="  跨机同步  ")
-        self.main_nb.add(tab_local, text="  内部微同步  ")
+        self.main_nb.add(tab_local, text="  本机同步  ")
 
         # --- 1. Sync scope selection (shared across LAN & offline zip export/import) ---
         lf_scope = ttk.LabelFrame(
@@ -309,7 +309,7 @@ class AiSyncApp:
             variable=self.var_force,
         ).pack(side="left")
 
-        # --- Tab 2: 内部微同步 (Skill 同步 / 全 Agent 残留清理 / 会话跨 Agent 导出/导入) ---
+        # --- Tab 2: 本机同步 (Skill 同步 / 全 Agent 残留清理 / 会话跨 Agent 导出/导入) ---
         self._build_local_ops_tab(tab_local)
 
         # --- 4. Log (shared across both tabs) ---
@@ -418,7 +418,12 @@ class AiSyncApp:
         self.cb_dir["values"] = str_dirs
         saved = self.cfg.get("agy_dir")
         if saved and saved in str_dirs:
-            self.var_agy_dir.set(saved)
+            saved_has_db = (Path(saved) / core.SUMMARIES_DB).exists()
+            first_has_db = (Path(str_dirs[0]) / core.SUMMARIES_DB).exists()
+            if not saved_has_db and first_has_db:
+                self.var_agy_dir.set(str_dirs[0])
+            else:
+                self.var_agy_dir.set(saved)
         else:
             self.var_agy_dir.set(str_dirs[0])
 
@@ -697,21 +702,33 @@ class AiSyncApp:
             if info["deleted_threads"] + info["legacy_deleted_threads"] + info["deleted_projects"] == 0:
                 messagebox.showinfo("无需清理", "T3 Code 没有发现已删除残留记录。")
                 return
-            if not messagebox.askyesno(
+            running = core.is_t3_running()
+            auto_restart = False
+            force = self.var_force.get()
+            if running and not force:
+                ans = messagebox.askyesno(
+                    "T3 Code 正在运行",
+                    f"检测到 T3 Code 正在运行（{', '.join(running)}）。\n\n"
+                    "是否自动执行：先关闭 T3 Code → 备份并清理残留 → 再自动重新拉起？",
+                )
+                if not ans:
+                    return
+                auto_restart = True
+            elif not messagebox.askyesno(
                 "确认清理 T3 Code",
                 f"将清理已删除线程 {info['deleted_threads']} 个及关联记录、已删除项目 {info['deleted_projects']} 个并执行 VACUUM（先自动备份）。\n确定继续吗？",
             ):
                 return
-            force = self.var_force.get()
 
             def task() -> None:
-                res = local_ops.cleanup_t3_orphans(t3_d, force=force, log=self.log)
+                res = local_ops.cleanup_t3_orphans(t3_d, force=force, auto_restart=auto_restart, log=self.log)
                 self.root.after(0, _scan_all)
+                restart_note = "\n已尝试自动重新拉起 T3 Code。" if (auto_restart and running) else ""
                 self.root.after(
                     0,
                     lambda: messagebox.showinfo(
                         "T3 清理完成",
-                        f"已移除线程 {res['removed_threads']} 个（关联行 {res['removed_rows']} 条）、项目 {res['removed_projects']} 个。",
+                        f"已移除线程 {res['removed_threads']} 个（关联行 {res['removed_rows']} 条）、项目 {res['removed_projects']} 个。{restart_note}",
                     ),
                 )
 
@@ -724,23 +741,35 @@ class AiSyncApp:
             if total == 0:
                 messagebox.showinfo("无需清理", "OpenCode 没有发现孤儿数据或日志膨胀。")
                 return
-            if not messagebox.askyesno(
+            running = core.is_opencode_running()
+            auto_restart = False
+            force = self.var_force.get()
+            if running and not force:
+                ans = messagebox.askyesno(
+                    "OpenCode 正在运行",
+                    f"检测到 OpenCode 正在运行（{', '.join(running)}）。\n\n"
+                    "是否自动执行：先关闭 OpenCode → 备份并清理残留 → 再自动重新拉起？",
+                )
+                if not ans:
+                    return
+                auto_restart = True
+            elif not messagebox.askyesno(
                 "确认清理 OpenCode",
                 f"将清理孤儿消息 {info['orphan_messages']} / 分片 {info['orphan_parts']} / "
                 f"无引用 blob {info['orphan_blobs'] + info['orphan_blobs_v2']} / 日志 {info['log_files']} 个（先备份数据库）。\n确定继续吗？",
             ):
                 return
-            force = self.var_force.get()
 
             def task() -> None:
-                res = local_ops.cleanup_opencode_orphans(oc_d, force=force, log=self.log)
+                res = local_ops.cleanup_opencode_orphans(oc_d, force=force, auto_restart=auto_restart, log=self.log)
                 self.root.after(0, _scan_all)
+                restart_note = "\n已尝试自动重新拉起 OpenCode。" if (auto_restart and running) else ""
                 self.root.after(
                     0,
                     lambda: messagebox.showinfo(
                         "OpenCode 清理完成",
                         f"已清理消息 {res['removed_messages']} / 分片 {res['removed_parts']} / "
-                        f"blob {res['removed_blobs']} / 日志 {res['removed_logs']} 个。",
+                        f"blob {res['removed_blobs']} / 日志 {res['removed_logs']} 个。{restart_note}",
                     ),
                 )
 
@@ -774,7 +803,7 @@ class AiSyncApp:
             return _clean_extra
 
         for lbl_var, clean_fn in (
-            (var_clean_agy, self._cleanup_local),
+            (var_clean_agy, lambda: self._cleanup_local(on_done=_scan_all)),
             (var_clean_t3, _clean_t3),
             (var_clean_oc, _clean_oc),
             (var_clean_claude, _make_extra_cleaner("claude", "Claude")),
@@ -788,37 +817,54 @@ class AiSyncApp:
 
         ttk.Button(t_clean, text="一键扫描全部 Agent", command=_scan_all).pack(anchor="w", pady=(10, 0))
 
-        # --- Tab 3: 会话跨 Agent 导出 / 原生导入 ---
+        # --- Tab 3: 会话跨Agent同步 ---
         t_exp = ttk.Frame(nb, padding=10)
-        nb.add(t_exp, text="会话跨 Agent 导出/导入")
+        nb.add(t_exp, text="会话跨Agent同步")
 
         r_e1 = ttk.Frame(t_exp)
         r_e1.pack(fill="x", pady=(0, 4))
-        ttk.Label(r_e1, text="来源 Agent：").pack(side="left")
+        ttk.Label(r_e1, text="来源：").pack(side="left")
         var_exp_agent = tk.StringVar(value="agy")
         cb_exp = ttk.Combobox(
             r_e1,
             textvariable=var_exp_agent,
             values=["agy", "t3", "opencode", "claude", "codex", "deepseek"],
             state="readonly",
-            width=11,
+            width=10,
         )
-        cb_exp.pack(side="left", padx=(4, 10))
+        cb_exp.pack(side="left", padx=(2, 8))
+        ttk.Label(r_e1, text="→ 目标：").pack(side="left")
+        var_target_agent = tk.StringVar(value="opencode")
+        ttk.Combobox(
+            r_e1,
+            textvariable=var_target_agent,
+            values=["opencode", "t3", "claude", "codex", "deepseek", "agy"],
+            state="readonly",
+            width=10,
+        ).pack(side="left", padx=(2, 10))
         var_exp_mode = tk.StringVar(value="compact")
         ttk.Radiobutton(r_e1, text="精简（省 token）", variable=var_exp_mode, value="compact").pack(side="left", padx=3)
         ttk.Radiobutton(r_e1, text="完整", variable=var_exp_mode, value="full").pack(side="left", padx=3)
         var_exp_fmt = tk.StringVar(value="md")
-        ttk.Radiobutton(r_e1, text="Markdown", variable=var_exp_fmt, value="md").pack(side="left", padx=(8, 3))
-        ttk.Radiobutton(r_e1, text="JSON", variable=var_exp_fmt, value="json").pack(side="left", padx=3)
+        ttk.Radiobutton(r_e1, text="MD", variable=var_exp_fmt, value="md").pack(side="left", padx=(8, 2))
+        ttk.Radiobutton(r_e1, text="JSON", variable=var_exp_fmt, value="json").pack(side="left", padx=2)
+
+        r_pol = ttk.Frame(t_exp)
+        r_pol.pack(fill="x", pady=(0, 4))
+        ttk.Label(r_pol, text="同步方式：").pack(side="left")
+        var_sync_policy = tk.StringVar(value="newer")
+        ttk.Radiobutton(r_pol, text="去重同步（同名留最新）", variable=var_sync_policy, value="newer").pack(side="left", padx=(2, 10))
+        ttk.Radiobutton(r_pol, text="覆盖同步（强制覆盖同名）", variable=var_sync_policy, value="overwrite").pack(side="left", padx=(0, 10))
+        ttk.Radiobutton(r_pol, text="仅补缺（跳过已有同名）", variable=var_sync_policy, value="skip").pack(side="left")
 
         r_e2 = ttk.Frame(t_exp)
         r_e2.pack(fill="x", pady=(0, 4))
         ttk.Label(r_e2, text="搜索标题：").pack(side="left")
         var_exp_filter = tk.StringVar()
-        ent_filter = ttk.Entry(r_e2, textvariable=var_exp_filter, width=22)
+        ent_filter = ttk.Entry(r_e2, textvariable=var_exp_filter, width=20)
         ent_filter.pack(side="left", padx=(2, 12))
-        ttk.Label(r_e2, text="OpenCode 导入目录：").pack(side="left")
-        var_oc_target_dir = tk.StringVar(value=str(Path.home()))
+        ttk.Label(r_e2, text="目标项目目录：").pack(side="left")
+        var_oc_target_dir = tk.StringVar(value=local_ops.detect_default_opencode_project_dir())
         ttk.Entry(r_e2, textvariable=var_oc_target_dir).pack(side="left", fill="x", expand=True, padx=(2, 4))
 
         def _pick_oc_target() -> None:
@@ -892,54 +938,194 @@ class AiSyncApp:
 
             self._run_bg(task)
 
-        def _do_import_opencode() -> None:
+        def _do_import_target() -> None:
             ids = [str(session_cache[i]["id"]) for i in lb.curselection()]
             if not ids:
                 messagebox.showinfo("提示", "请先在列表中选择至少 1 条会话。")
                 return
             ag = var_exp_agent.get()
+            tgt = var_target_agent.get()
             mode = var_exp_mode.get()
+            policy = var_sync_policy.get()
             agy_d = self._get_agy_dir(allow_missing=True)
             t3_d = self._get_t3_dir()
             oc_d = self._get_oc_data_dir()
+            tdir = var_oc_target_dir.get().strip()
 
             def task() -> None:
-                res = local_ops.import_sessions_to_opencode(
+                res = local_ops.import_sessions_to_target(
                     ag,
+                    tgt,
                     ids,
                     agy_dir=agy_d,
                     t3_dir=t3_d,
                     oc_data_dir=oc_d,
                     mode=mode,
-                    directory=var_oc_target_dir.get().strip(),
+                    directory=tdir,
+                    sync_policy=policy,
                     log=self.log,
                 )
-                self.root.after(
-                    0,
-                    lambda: messagebox.showinfo(
-                        "OpenCode 原生导入完成",
-                        f"成功导入：{res['imported']} 条（保留原会话标题）\n目标目录：{res['directory']}"
-                        + (f"\n失败：{len(res['errors'])} 条（详见运行日志）" if res["errors"] else ""),
-                    ),
-                )
+
+                def _show_done() -> None:
+                    if res.get("mode") == "handoff":
+                        self.root.clipboard_clear()
+                        self.root.clipboard_append(str(res.get("resume_prompt") or ""))
+                        messagebox.showinfo(
+                            f"已生成 {tgt} 交接包（已复制 Prompt）",
+                            f"{tgt} 暂不支持安全的原生库直写，已生成 {res['imported']} 份精简交接包到：\n{res['directory']}\n\n"
+                            f"预估约 {res.get('approx_tokens', 0)} tokens，交接 Prompt 已复制到剪贴板。",
+                        )
+                    else:
+                        skipped = res.get("skipped") or []
+                        replaced = int(res.get("replaced") or 0)
+                        extra = ""
+                        if replaced:
+                            extra += f"\n覆盖同名旧会话：{replaced} 条"
+                        if skipped:
+                            extra += f"\n跳过（目标已是最新）：{len(skipped)} 条"
+                        if res["errors"]:
+                            extra += f"\n失败：{len(res['errors'])} 条（详见运行日志）"
+                        messagebox.showinfo(
+                            f"已导入到 {tgt}",
+                            f"成功导入：{res['imported']} 条（保留原会话标题）\n目标目录：{res['directory']}{extra}",
+                        )
+
+                self.root.after(0, _show_done)
 
             self._run_bg(task)
 
+        def _do_aggregate_sync_all() -> None:
+            policy = var_sync_policy.get()
+            pol_lbl = {
+                "newer": "去重同步（同名留最新）",
+                "overwrite": "覆盖同步（强制覆盖同名）",
+                "skip": "仅补缺（跳过已有同名）",
+            }.get(policy, policy)
+            mode = var_exp_mode.get()
+            agy_d = self._get_agy_dir(allow_missing=True)
+            t3_d = self._get_t3_dir()
+            oc_d = self._get_oc_data_dir()
+            tdir = var_oc_target_dir.get().strip() or local_ops.detect_default_opencode_project_dir(oc_d)
+            present = local_ops.detect_installed_session_targets(agy_dir=agy_d, t3_dir=t3_d, oc_data_dir=oc_d)
+
+            dlg = tk.Toplevel(self.root)
+            dlg.title("全端汇总整理并同步 — 选择来源与目标")
+            dlg.geometry("640x360")
+            dlg.resizable(False, False)
+            _apply_window_icon(dlg)
+            dlg.transient(self.root)
+            dlg.grab_set()
+
+            body = ttk.Frame(dlg, padding=14)
+            body.pack(fill="both", expand=True)
+            ttk.Label(
+                body,
+                text=f"同步方式：{pol_lbl}   |   目标项目目录：{tdir}",
+                justify="left",
+                wraplength=600,
+                foreground="#0b5394",
+            ).pack(anchor="w", pady=(0, 8))
+
+            cols = ttk.Frame(body)
+            cols.pack(fill="both", expand=True)
+            lf_src = ttk.LabelFrame(cols, text="1. 汇总来源（从哪些端收集）", padding=8)
+            lf_src.pack(side="left", fill="both", expand=True, padx=(0, 6))
+            lf_dst = ttk.LabelFrame(cols, text="2. 同步写入目标", padding=8)
+            lf_dst.pack(side="left", fill="both", expand=True, padx=(6, 0))
+
+            src_meta = [
+                ("agy", "Antigravity 主会话", True),
+                ("opencode", "OpenCode", True),
+                ("t3", "T3 Code", True),
+                ("claude", "Claude Code", False),
+                ("codex", "Codex（已过滤 T3 底层碎片）", False),
+                ("deepseek", "DeepSeek", False),
+            ]
+            src_vars: dict[str, tk.BooleanVar] = {}
+            for k, lbl, def_on in src_meta:
+                is_here = True if k == "agy" else bool(present.get(k))
+                suffix = "" if is_here else " [未检测到]"
+                v = tk.BooleanVar(value=(def_on and is_here))
+                src_vars[k] = v
+                ttk.Checkbutton(lf_src, text=f"{lbl}{suffix}", variable=v).pack(anchor="w", pady=2)
+
+            target_meta = [
+                ("opencode", "OpenCode（原生 0-token）"),
+                ("t3", "T3 Code（原生 0-token，自动重启）"),
+                ("claude", "Claude Code（原生 0-token）"),
+                ("codex", "Codex（原生 0-token）"),
+                ("deepseek", "DeepSeek（原生 0-token）"),
+                ("agy", "Antigravity CLI（agy -p 建壳）"),
+            ]
+            chk_vars: dict[str, tk.BooleanVar] = {}
+            for k, lbl in target_meta:
+                is_here = bool(present.get(k))
+                suffix = "" if is_here else " [未检测到]"
+                default_on = is_here and k in ("opencode", "t3")
+                v = tk.BooleanVar(value=default_on)
+                chk_vars[k] = v
+                ttk.Checkbutton(lf_dst, text=f"{lbl}{suffix}", variable=v).pack(anchor="w", pady=2)
+
+            foot = ttk.Frame(body)
+            foot.pack(fill="x", pady=(10, 0))
+
+            def _start() -> None:
+                chosen_src = [k for k, v in src_vars.items() if v.get()]
+                chosen = [k for k, v in chk_vars.items() if v.get()]
+                if not chosen_src:
+                    messagebox.showinfo("提示", "请至少勾选 1 个汇总来源。", parent=dlg)
+                    return
+                if not chosen:
+                    messagebox.showinfo("提示", "请至少勾选 1 个目标 Agent。", parent=dlg)
+                    return
+                dlg.destroy()
+
+                def task() -> None:
+                    res = local_ops.aggregate_and_sync_all_agents(
+                        agy_dir=agy_d,
+                        t3_dir=t3_d,
+                        oc_data_dir=oc_d,
+                        sources=chosen_src,
+                        targets=chosen,
+                        mode=mode,
+                        oc_directory=tdir,
+                        sync_policy=policy,
+                        log=self.log,
+                    )
+                    lines = [
+                        f"扫描会话：{res['total_scanned']} 条 → 去重后唯一标题：{res['unique_titles']} 个（解决冲突 {res['dup_resolved']} 组）",
+                        "",
+                    ]
+                    for tgt, st in res["per_target"].items():
+                        tag = "原生0-token" if tgt in ("opencode", "t3", "claude", "codex", "deepseek") else "官方接口/CLI"
+                        lines.append(
+                            f"• {tgt} ({tag})：写入 {st['imported']} / 覆盖 {st['replaced']} / 跳过 {st['skipped']} / 异常 {st['errors']}"
+                        )
+                    self.root.after(0, _load_sessions)
+                    self.root.after(0, lambda: messagebox.showinfo("全端汇总同步完成", "\n".join(lines)))
+
+                self._run_bg(task)
+
+            ttk.Button(foot, text="取消", width=9, command=dlg.destroy).pack(side="right", padx=(6, 0))
+            ttk.Button(foot, text="开始汇总同步", width=14, command=_start).pack(side="right")
+
         r_eb = ttk.Frame(t_exp)
         r_eb.pack(fill="x", pady=(4, 0))
-        ttk.Button(r_eb, text="刷新", width=6, command=_load_sessions).pack(side="left", padx=(0, 6))
-        ttk.Button(r_eb, text="全选", width=6, command=lambda: lb.select_set(0, "end")).pack(side="left", padx=(0, 6))
-        ttk.Button(r_eb, text="导入选中到 OpenCode", command=_do_import_opencode).pack(side="left", padx=(0, 6))
-        ttk.Button(r_eb, text="导出选中并复制 Prompt", command=lambda: _do_export(False)).pack(side="left", padx=(0, 6))
-        ttk.Button(r_eb, text="导出全部", command=lambda: _do_export(True)).pack(side="left", padx=(0, 6))
+        ttk.Button(r_eb, text="刷新", width=5, command=_load_sessions).pack(side="left", padx=(0, 4))
+        ttk.Button(r_eb, text="全选", width=5, command=lambda: lb.select_set(0, "end")).pack(side="left", padx=(0, 4))
+        ttk.Button(r_eb, text="导入选中到目标", command=_do_import_target).pack(side="left", padx=(0, 4))
+        ttk.Button(r_eb, text="汇总全端并同步", command=_do_aggregate_sync_all).pack(side="left", padx=(0, 4))
+        ttk.Button(r_eb, text="导出交接包", command=lambda: _do_export(False)).pack(side="left", padx=(0, 4))
         ttk.Button(
             r_eb,
-            text="打开交接目录",
+            text="交接目录",
             command=lambda: (local_ops.HANDOFF_DIR.mkdir(parents=True, exist_ok=True), open_in_file_manager(local_ops.HANDOFF_DIR)),
         ).pack(side="right")
 
         def _on_main_tab_changed(_e=None) -> None:
             if self.main_nb.select() == str(parent):
+                if var_oc_target_dir.get().strip() == str(Path.home()):
+                    var_oc_target_dir.set(local_ops.detect_default_opencode_project_dir(self._get_oc_data_dir()))
                 _refresh_skills()
                 _scan_all()
                 _load_sessions()
@@ -998,7 +1184,7 @@ class AiSyncApp:
         self.var_orphan_summary.set(msg)
         self.log(f"[残留扫描] {msg}")
 
-    def _cleanup_local(self) -> None:
+    def _cleanup_local(self, on_done=None) -> None:
         try:
             agy_dir = self._get_agy_dir()
         except Exception as exc:
@@ -1013,29 +1199,52 @@ class AiSyncApp:
             self.log("扫描完成：没有发现已删除或孤儿残留会话。")
             messagebox.showinfo("无需清理", f"当前 {info['valid_count']} 个主会话数据都很干净，没有发现已删除或孤儿残留。")
             return
-        ok = messagebox.askyesno(
-            "确认清理已删除会话",
-            f"检测到以下已删除/无本体的残留数据（清理前会自动备份）：\n\n"
-            f"• conversation_summaries.db 残留索引：{n_sum} 条\n"
-            f"• 父会话已删除的子代理：{n_sub} 个\n"
-            f"• annotations 孤儿标题注解：{n_ann} 个\n"
-            f"• brain 孤儿目录：{n_br} 个\n\n"
-            f"确定立即清理吗？（不会影响现有的 {info['valid_count']} 个主会话及存活子代理）",
-        )
-        if not ok:
-            return
+
+        needs_db_write = (n_sum + n_sub) > 0
+        running = core.is_antigravity_running()
         force = self.var_force.get()
+        auto_restart = False
+
+        if needs_db_write and running and not force:
+            ok = messagebox.askyesno(
+                "Antigravity 正在运行",
+                f"检测到 Antigravity 正在运行（{', '.join(running)}），且本次需要清理数据库索引：\n\n"
+                f"• conversation_summaries.db 残留索引：{n_sum} 条\n"
+                f"• 父会话已删除的子代理：{n_sub} 个\n"
+                f"• annotations 孤儿标题注解：{n_ann} 个\n"
+                f"• brain 孤儿目录：{n_br} 个\n\n"
+                "是否自动执行：先关闭 Antigravity → 备份并清理残留 → 再自动重新拉起？",
+            )
+            if not ok:
+                return
+            auto_restart = True
+        else:
+            online_hint = "\n（仅清理孤儿文件/目录，不写数据库，无需退出 Antigravity）" if (running and not needs_db_write) else ""
+            ok = messagebox.askyesno(
+                "确认清理已删除会话",
+                f"检测到以下已删除/无本体的残留数据（清理前会自动备份）：\n\n"
+                f"• conversation_summaries.db 残留索引：{n_sum} 条\n"
+                f"• 父会话已删除的子代理：{n_sub} 个\n"
+                f"• annotations 孤儿标题注解：{n_ann} 个\n"
+                f"• brain 孤儿目录：{n_br} 个{online_hint}\n\n"
+                f"确定立即清理吗？（不会影响现有的 {info['valid_count']} 个主会话及存活子代理）",
+            )
+            if not ok:
+                return
 
         def task() -> None:
-            res = core.cleanup_orphans(agy_dir, force=force, log=self.log)
+            res = core.cleanup_orphans(agy_dir, force=force, auto_restart=auto_restart, log=self.log)
             self.root.after(0, self._refresh_local_stats)
             self.root.after(0, self._scan_orphans)
+            if on_done is not None:
+                self.root.after(0, on_done)
+            restart_note = "\n已尝试自动重新拉起 Antigravity。" if (auto_restart and running) else ""
             self.root.after(
                 0,
                 lambda: messagebox.showinfo(
                     "清理完成",
                     f"已移除：索引 {res['removed_summaries']} 条 / 孤儿子代理 {res['removed_subagents']} 个 / "
-                    f"注解 {res['removed_anns']} 个 / 目录 {res['removed_brains']} 个。",
+                    f"注解 {res['removed_anns']} 个 / 目录 {res['removed_brains']} 个。{restart_note}",
                 ),
             )
 

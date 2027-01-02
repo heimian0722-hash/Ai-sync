@@ -746,6 +746,42 @@ class AiSyncTests(unittest.TestCase):
             self.assertIn("/usr/bin/antigravity", msg)
             mpopen.assert_called_once()
 
+    def test_cleanup_orphans_online_for_brain_only_and_auto_restart_for_db(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            agy = _make_agy_dir(root / ".gemini" / "antigravity", "11111111-1111-1111-1111-111111111111", "Keep")
+            orphan_br = agy / "brain" / "deadbeef-0000-0000-0000-000000000000"
+            orphan_br.mkdir(parents=True)
+            (orphan_br / "note.txt").write_text("hi", encoding="utf-8")
+
+            # Case 1: Only orphan brain dir -> cleans online even while Antigravity is running
+            with mock.patch.object(core, "BACKUP_ROOT", root / "backups"), \
+                 mock.patch.object(core, "is_antigravity_running", return_value=["antigravity-app"]), \
+                 mock.patch.object(core, "stop_antigravity") as mstop, \
+                 mock.patch.object(core, "start_antigravity") as mstart:
+                res = core.cleanup_orphans(agy, force=False, auto_restart=False)
+            self.assertEqual(res["removed_brains"], 1)
+            self.assertFalse(orphan_br.exists())
+            mstop.assert_not_called()
+            mstart.assert_not_called()
+
+            # Case 2: Orphan summary row -> stops & restarts Antigravity when auto_restart=True
+            with contextlib.closing(sqlite3.connect(agy / core.SUMMARIES_DB)) as con:
+                con.execute(
+                    "INSERT INTO conversation_summaries(conversation_id, title, last_modified_time, app_data_dir) "
+                    "VALUES (?, ?, ?, ?)",
+                    ("22222222-2222-2222-2222-222222222222", "Deleted", "2026-01-01 00:00:00+00:00", "antigravity"),
+                )
+                con.commit()
+            with mock.patch.object(core, "BACKUP_ROOT", root / "backups"), \
+                 mock.patch.object(core, "is_antigravity_running", return_value=["antigravity-app"]), \
+                 mock.patch.object(core, "stop_antigravity") as mstop, \
+                 mock.patch.object(core, "start_antigravity") as mstart:
+                res2 = core.cleanup_orphans(agy, force=False, auto_restart=True)
+            self.assertEqual(res2["removed_summaries"], 1)
+            mstop.assert_called_once()
+            mstart.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

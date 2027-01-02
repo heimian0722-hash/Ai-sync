@@ -163,6 +163,9 @@ class LocalOpsTests(unittest.TestCase):
         self.assertEqual(payload["messages"][0]["text"], "你好")
         self.assertEqual(payload["messages"][1]["type"], "assistant")
         self.assertEqual(payload["messages"][1]["content"][0]["text"], "你好！请问需要什么帮助？")
+        # Original timestamps must be preserved (2026-12-30), NOT overwritten with current wall clock
+        self.assertEqual(payload["info"]["time"]["created"], local_ops._parse_ts_ms("2026-12-30T10:00:00Z", 0))
+        self.assertEqual(payload["info"]["time"]["updated"], local_ops._parse_ts_ms("2026-12-30T10:00:05Z", 0))
 
     def test_preview_skill_diff_classifies_missing_conflict_and_linked(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -238,6 +241,418 @@ class LocalOpsTests(unittest.TestCase):
             cleaned = local_ops.cleanup_extra_agent_orphans("claude", home=home)
             self.assertEqual(cleaned["removed_empty"], 1)
             self.assertEqual(cleaned["removed_logs"], 1)
+
+    def test_import_sessions_to_claude_codex_deepseek(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            cid = "11111111-1111-1111-1111-111111111111"
+            agy = root / "agy"
+            (agy / "conversations").mkdir(parents=True)
+            (agy / "brain" / cid / ".system_generated" / "logs").mkdir(parents=True)
+            (agy / "annotations").mkdir(parents=True)
+            with contextlib.closing(sqlite3.connect(agy / "conversations" / f"{cid}.db")) as con:
+                con.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+                con.commit()
+            (agy / "annotations" / f"{cid}.pbtxt").write_text('title:"Cross Target Title"\n', encoding="utf-8")
+            (agy / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+                "\n".join([
+                    json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "问题一"}),
+                    json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "回答一"}),
+                ]),
+                encoding="utf-8",
+            )
+
+            for tgt in ("claude", "codex", "deepseek"):
+                res = local_ops.import_sessions_to_target(
+                    "agy", tgt, [cid], agy_dir=agy, mode="compact", directory="/tmp/demo", home=home
+                )
+                self.assertEqual(res["imported"], 1)
+                self.assertEqual(res["mode"], "native-file")
+                out_f = Path(res["files"][0])
+                self.assertTrue(out_f.exists())
+                self.assertIn("Cross Target Title", out_f.read_text(encoding="utf-8"))
+
+    def test_cleanup_t3_auto_restart_stops_and_starts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            t3_dir = root / ".t3"
+            db_path = t3_dir / core.T3_DB_REL
+            db_path.parent.mkdir(parents=True)
+            with contextlib.closing(sqlite3.connect(db_path)) as con:
+                con.execute("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, deleted_at TEXT)")
+                con.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('t-del', '2026-12-25')")
+                con.commit()
+            with mock.patch.object(core, "BACKUP_ROOT", root / "backups"), \
+                 mock.patch.object(core, "is_t3_running", return_value=["t3"]), \
+                 mock.patch.object(core, "stop_t3") as m_stop, \
+                 mock.patch.object(core, "start_t3") as m_start:
+                res = local_ops.cleanup_t3_orphans(t3_dir, auto_restart=True)
+            self.assertEqual(res["removed_threads"], 1)
+            m_stop.assert_called_once()
+            m_start.assert_called_once()
+
+    def test_import_same_title_replaces_only_when_newer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            cid = "22222222-2222-2222-2222-222222222222"
+            agy = root / "agy"
+            (agy / "conversations").mkdir(parents=True)
+            (agy / "brain" / cid / ".system_generated" / "logs").mkdir(parents=True)
+            (agy / "annotations").mkdir(parents=True)
+            with contextlib.closing(sqlite3.connect(agy / "conversations" / f"{cid}.db")) as con:
+                con.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+                con.commit()
+            (agy / "annotations" / f"{cid}.pbtxt").write_text('title:"Same Title"\n', encoding="utf-8")
+            with contextlib.closing(sqlite3.connect(agy / core.SUMMARIES_DB)) as con:
+                con.execute(
+                    "CREATE TABLE conversation_summaries "
+                    "(conversation_id TEXT PRIMARY KEY, title TEXT, last_modified_time TEXT)"
+                )
+                con.execute("INSERT INTO conversation_summaries VALUES (?, 'Same Title', '2026-12-20T10:00:00Z')", (cid,))
+                con.commit()
+            (agy / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+                json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "源消息"}),
+                encoding="utf-8",
+            )
+
+            # Create an existing NEWER Claude session with the same title
+            old_dir = home / ".claude" / "projects" / "demo"
+            old_dir.mkdir(parents=True)
+            old_file = old_dir / "existing.jsonl"
+            old_file.write_text(
+                json.dumps({"type": "summary", "summary": "Same Title"}) + "\n"
+                + json.dumps({"message": {"role": "user", "content": "目标最新消息"}}),
+                encoding="utf-8",
+            )
+            import os as _os
+            # Set mtime of existing target to 2026-12-30 (newer than 2026-12-20)
+            newer_ts = 1798624800
+            _os.utime(old_file, (newer_ts, newer_ts))
+
+            res_skip = local_ops.import_sessions_to_target(
+                "agy", "claude", [cid], agy_dir=agy, home=home, mode="compact"
+            )
+            self.assertEqual(res_skip["imported"], 0)
+            self.assertEqual(res_skip["skipped"], ["Same Title"])
+            self.assertTrue(old_file.exists())
+
+            # Now set existing target to OLDER (2026-12-01) -> must replace
+            older_ts = 1796119200
+            _os.utime(old_file, (older_ts, older_ts))
+            res_rep = local_ops.import_sessions_to_target(
+                "agy", "claude", [cid], agy_dir=agy, home=home, mode="compact"
+            )
+            self.assertEqual(res_rep["imported"], 1)
+            self.assertEqual(res_rep["replaced"], 1)
+            self.assertFalse(old_file.exists())
+
+    def test_aggregate_and_sync_all_agents_keeps_newest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            c_dir = home / ".claude" / "projects" / "demo"
+            c_dir.mkdir(parents=True)
+            cf = c_dir / "c1.jsonl"
+            cf.write_text(
+                json.dumps({"type": "summary", "summary": "Shared Topic"}) + "\n"
+                + json.dumps({"message": {"role": "user", "content": "from claude"}}),
+                encoding="utf-8",
+            )
+            import os as _os
+            _os.utime(cf, (1798624800, 1798624800))  # 2026-12-30 (newer)
+
+            ds_dir = home / ".deepseek" / "chats"
+            ds_dir.mkdir(parents=True)
+            df = ds_dir / "d1.json"
+            df.write_text(json.dumps({"messages": [{"role": "user", "content": "old ds"}]}), encoding="utf-8")
+
+            with mock.patch.object(local_ops, "HANDOFF_DIR", root / "handoff"):
+                res = local_ops.aggregate_and_sync_all_agents(
+                    agy_dir=root / "no_agy",
+                    t3_dir=root / "no_t3",
+                    oc_data_dir=root / "no_oc",
+                    targets=["codex", "deepseek"],
+                    home=home,
+                )
+            self.assertEqual(res["total_scanned"], 2)
+            self.assertEqual(res["unique_titles"], 2)
+            self.assertEqual(res["per_target"]["codex"]["imported"], 2)
+            self.assertEqual(res["per_target"]["deepseek"]["imported"], 1)
+
+    def test_import_sessions_to_t3_native_inserts_and_replaces(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            t3_dir = root / ".t3"
+            db_path = t3_dir / core.T3_DB_REL
+            db_path.parent.mkdir(parents=True)
+            with contextlib.closing(sqlite3.connect(db_path)) as con:
+                con.execute(
+                    "CREATE TABLE projection_projects "
+                    "(project_id TEXT PRIMARY KEY, updated_at TEXT, deleted_at TEXT, default_model_selection_json TEXT)"
+                )
+                con.execute(
+                    "CREATE TABLE orchestration_v2_projection_threads "
+                    "(thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, default_provider TEXT, runtime_mode TEXT, "
+                    "interaction_mode TEXT, active_provider_thread_id TEXT, created_at TEXT, updated_at TEXT, archived_at TEXT, "
+                    "deleted_at TEXT, payload_json TEXT, provider_instance_id TEXT, fork_run_ids_json TEXT)"
+                )
+                con.execute(
+                    "CREATE TABLE orchestration_v2_projection_runs "
+                    "(run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INTEGER, provider TEXT, provider_thread_id TEXT, "
+                    "status TEXT, requested_at TEXT, completed_at TEXT, payload_json TEXT, provider_instance_id TEXT, model_anchor INTEGER)"
+                )
+                con.execute(
+                    "CREATE TABLE orchestration_v2_projection_nodes "
+                    "(node_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, parent_node_id TEXT, root_node_id TEXT, "
+                    "kind TEXT, status TEXT, started_at TEXT, completed_at TEXT, payload_json TEXT)"
+                )
+                con.execute(
+                    "CREATE TABLE orchestration_v2_projection_messages "
+                    "(message_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, node_id TEXT, role TEXT, streaming INTEGER, "
+                    "created_at TEXT, updated_at TEXT, payload_json TEXT, search_text TEXT, cjk_bigrams TEXT)"
+                )
+                con.execute(
+                    "CREATE TABLE orchestration_v2_projection_turn_items "
+                    "(turn_item_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, node_id TEXT, ordinal INTEGER, "
+                    "type TEXT, status TEXT, updated_at TEXT, payload_json TEXT, inline_work_output INTEGER)"
+                )
+                con.execute(
+                    "CREATE TABLE orchestration_v2_turn_item_positions (thread_id TEXT, turn_item_id TEXT, ordinal INTEGER)"
+                )
+                con.execute("INSERT INTO projection_projects VALUES ('proj-1', '2026-12-30', NULL, NULL)")
+                con.execute(
+                    "INSERT INTO orchestration_v2_projection_threads VALUES "
+                    "('tid-old', 'proj-1', 'Existing Topic', 'codex', 'full-access', 'default', NULL, '2026-12-10', '2026-12-10T00:00:00Z', NULL, NULL, '{}', 'codex', NULL)"
+                )
+                con.commit()
+
+            agy = root / "agy"
+            c_new = "33333333-3333-3333-3333-333333333333"
+            c_upd = "44444444-4444-4444-4444-444444444444"
+            (agy / "conversations").mkdir(parents=True)
+            (agy / "annotations").mkdir(parents=True)
+            with contextlib.closing(sqlite3.connect(agy / core.SUMMARIES_DB)) as con:
+                con.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, last_modified_time TEXT)")
+                con.execute("INSERT INTO conversation_summaries VALUES (?, 'Brand New Topic', '2026-12-30T10:00:00Z')", (c_new,))
+                con.execute("INSERT INTO conversation_summaries VALUES (?, 'Existing Topic', '2026-12-30T10:00:00Z')", (c_upd,))
+                con.commit()
+            for cid in (c_new, c_upd):
+                with contextlib.closing(sqlite3.connect(agy / "conversations" / f"{cid}.db")) as con:
+                    con.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+                    con.commit()
+                (agy / "brain" / cid / ".system_generated" / "logs").mkdir(parents=True)
+                (agy / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+                    "\n".join([
+                        json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "问题内容"}),
+                        json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "回答内容"}),
+                    ]),
+                    encoding="utf-8",
+                )
+
+            with mock.patch.object(core, "BACKUP_ROOT", root / "backups"), \
+                 mock.patch.object(core, "is_t3_running", return_value=[]):
+                res = local_ops.import_sessions_to_t3_native("agy", [c_new, c_upd], agy_dir=agy, t3_dir=t3_dir)
+
+            self.assertEqual(res["imported"], 2)
+            self.assertEqual(res["replaced"], 1)
+            with contextlib.closing(sqlite3.connect(db_path)) as con:
+                titles = {r[0] for r in con.execute("SELECT title FROM orchestration_v2_projection_threads").fetchall()}
+                msg_cnt = con.execute("SELECT COUNT(*) FROM orchestration_v2_projection_messages").fetchone()[0]
+                ti_cnt = con.execute("SELECT COUNT(*) FROM orchestration_v2_projection_turn_items").fetchone()[0]
+            self.assertEqual(titles, {"Brand New Topic", "Existing Topic"})
+            self.assertEqual(msg_cnt, 4)
+            self.assertEqual(ti_cnt, 4)
+
+    def test_file_targets_preserve_original_mtime_and_deepseek_json_title_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            cid = "55555555-5555-5555-5555-555555555555"
+            agy = root / "agy"
+            (agy / "conversations").mkdir(parents=True)
+            (agy / "annotations").mkdir(parents=True)
+            with contextlib.closing(sqlite3.connect(agy / "conversations" / f"{cid}.db")) as con:
+                con.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+                con.commit()
+            with contextlib.closing(sqlite3.connect(agy / core.SUMMARIES_DB)) as con:
+                con.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, last_modified_time TEXT)")
+                con.execute("INSERT INTO conversation_summaries VALUES (?, 'Exact Title', '2026-12-15T08:30:00Z')", (cid,))
+                con.commit()
+            (agy / "brain" / cid / ".system_generated" / "logs").mkdir(parents=True)
+            (agy / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+                json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "hi", "created_at": "2026-12-15T08:30:00Z"}),
+                encoding="utf-8",
+            )
+            expected_ep = local_ops._parse_ts_epoch("2026-12-15T08:30:00Z")
+
+            for tgt in ("claude", "codex", "deepseek"):
+                r1 = local_ops.import_sessions_to_target("agy", tgt, [cid], agy_dir=agy, home=home)
+                self.assertEqual(r1["imported"], 1)
+                out_f = Path(r1["files"][0])
+                self.assertAlmostEqual(out_f.stat().st_mtime, expected_ep, delta=2.0)
+                if tgt == "codex":
+                    self.assertIn("2026/12/15", out_f.as_posix())
+                # Second import with identical timestamp must be skipped (proves title & mtime dedup works)
+                r2 = local_ops.import_sessions_to_target("agy", tgt, [cid], agy_dir=agy, home=home)
+                self.assertEqual(r2["imported"], 0)
+                self.assertEqual(r2["skipped"], ["Exact Title"])
+
+    def test_actual_message_timestamp_overrides_file_mtime_and_t3_thread_meta(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            # Claude file touched to 2027-01-02 (file mtime), but actual last message is 2026-12-01
+            c_dir = home / ".claude" / "projects" / "demo"
+            c_dir.mkdir(parents=True)
+            cf = c_dir / "old_msg_new_mtime.jsonl"
+            cf.write_text(
+                json.dumps({"type": "summary", "summary": "Time Precedence"}) + "\n"
+                + json.dumps({"message": {"role": "user", "content": "old"}, "timestamp": "2026-12-01T10:00:00Z"}) + "\n",
+                encoding="utf-8",
+            )
+            future_mtime = local_ops._parse_ts_epoch("2027-01-02T12:00:00Z")
+            os.utime(cf, (future_mtime, future_mtime))
+
+            c_list = local_ops.list_agent_sessions("claude", home=home)
+            self.assertEqual(c_list[0]["updated_at"], "2026-12-01T10:00:00Z")
+
+            # T3 thread row has updated_at=2027-01-02 (from unsettle), but actual last message is 2026-12-05
+            t3_dir = root / ".t3"
+            db_path = t3_dir / core.T3_DB_REL
+            db_path.parent.mkdir(parents=True)
+            with contextlib.closing(sqlite3.connect(db_path)) as con:
+                con.execute("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, updated_at TEXT, deleted_at TEXT)")
+                con.execute("CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, created_at TEXT)")
+                con.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('t1', 'Time Precedence', '2027-01-02T12:00:00Z', NULL)")
+                con.execute("INSERT INTO orchestration_v2_projection_messages VALUES ('m1', 't1', 'assistant', '2026-12-05T08:00:00Z')")
+                con.commit()
+
+            t3_list = local_ops.list_agent_sessions("t3", t3_dir=t3_dir)
+            self.assertEqual(t3_list[0]["updated_at"], "2026-12-05T08:00:00Z")
+
+    def test_sync_policy_overwrite_and_skip_modes(self) -> None:
+        self.assertEqual(local_ops._decide_same_title_action("newer", 100.0, 200.0), "skip")
+        self.assertEqual(local_ops._decide_same_title_action("newer", 300.0, 200.0), "replace")
+        self.assertEqual(local_ops._decide_same_title_action("overwrite", 100.0, 200.0), "replace")
+        self.assertEqual(local_ops._decide_same_title_action("skip", 300.0, 200.0), "skip")
+
+    def test_detect_default_opencode_project_dir_and_installed_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj = root / "my_proj"
+            proj.mkdir()
+            oc_data = root / "oc"
+            oc_data.mkdir()
+            with contextlib.closing(sqlite3.connect(oc_data / core.OPENCODE_DB_NAME)) as con:
+                con.execute("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, time_updated INTEGER)")
+                con.execute("INSERT INTO session_v2 VALUES ('s1', ?, 200)", (str(proj),))
+                con.commit()
+            self.assertEqual(local_ops.detect_default_opencode_project_dir(oc_data), str(proj))
+
+            home = root / "home"
+            (home / ".codex").mkdir(parents=True)
+            with mock.patch.object(local_ops, "_find_opencode_bin", return_value=""), \
+                 mock.patch.object(local_ops, "_find_agy_bin", return_value=""):
+                inst = local_ops.detect_installed_session_targets(
+                    t3_dir=root / "no_t3", oc_data_dir=oc_data, home=home
+                )
+            self.assertTrue(inst["opencode"])
+            self.assertTrue(inst["codex"])
+            self.assertFalse(inst["t3"])
+            self.assertFalse(inst["claude"])
+            self.assertFalse(inst["deepseek"])
+
+    def test_codex_list_filters_t3_scratch_and_system_fragments(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            sdir = home / ".codex" / "sessions" / "2026"
+            sdir.mkdir(parents=True)
+            # 1. T3-managed rollout inside ~/.t3/scratch -> MUST be skipped
+            (sdir / "rollout-t3.jsonl").write_text(
+                json.dumps({"type": "session_meta", "payload": {"cwd": "/home/ubuntu/.t3/scratch/proj1"}}) + "\n"
+                + json.dumps({"type": "response_item", "payload": {"role": "user", "content": [{"type": "input_text", "text": "内部碎片"}]}}) + "\n",
+                encoding="utf-8",
+            )
+            # 2. System preamble title -> MUST be skipped
+            (sdir / "rollout-sys.jsonl").write_text(
+                json.dumps({"type": "response_item", "payload": {"role": "user", "content": [{"type": "input_text", "text": "<environment_context>"}]}}) + "\n",
+                encoding="utf-8",
+            )
+            # 3. Real standalone Codex session -> MUST be kept
+            (sdir / "rollout-real.jsonl").write_text(
+                json.dumps({"type": "session_meta", "payload": {"cwd": "/home/ubuntu/myproj", "title": "Real Codex Chat"}}) + "\n"
+                + json.dumps({"type": "response_item", "payload": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]}}) + "\n",
+                encoding="utf-8",
+            )
+            found = local_ops._list_codex_sessions(home=home)
+            self.assertEqual([f["title"] for f in found], ["Real Codex Chat"])
+
+    def test_import_sessions_to_agy_prefers_ls_api_and_fixes_cli_flag_order(self) -> None:
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            agy_dir = root / "antigravity"
+            agy_dir.mkdir()
+            oc_data = root / "oc"
+            oc_data.mkdir()
+            with contextlib.closing(sqlite3.connect(oc_data / core.OPENCODE_DB_NAME)) as con:
+                con.execute(
+                    "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER)"
+                )
+                con.execute(
+                    "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, seq INTEGER, type TEXT, time_created INTEGER, data TEXT)"
+                )
+                con.execute(
+                    "INSERT INTO session_v2 VALUES ('ses_1', 'OC Session One', '/tmp', 1700000000000, 1700000005000)"
+                )
+                con.execute(
+                    "INSERT INTO session_message VALUES ('m1', 'ses_1', 1, 'user', 1700000001000, ?)",
+                    (json.dumps({"role": "user", "content": [{"type": "text", "text": "hello"}]}),),
+                )
+                con.execute(
+                    "INSERT INTO session_message VALUES ('m2', 'ses_1', 2, 'assistant', 1700000005000, ?)",
+                    (json.dumps({"role": "assistant", "content": [{"type": "text", "text": "world"}]}),),
+                )
+                con.commit()
+
+            calls: list[tuple[str, dict]] = []
+
+            def fake_ls(addr, csrf, method, payload, timeout=15.0):
+                calls.append((method, payload))
+                if method == "ListConversations":
+                    return {"conversations": []}
+                return {"conversation": {"id": "new-conv-1"}}
+
+            # Case 1: Live Language Server available -> uses ConversationService/CreateConversation with exact title
+            with mock.patch.object(local_ops, "HANDOFF_DIR", root / "handoffs"), \
+                 mock.patch.object(local_ops, "_discover_agy_ls", return_value=("127.0.0.1:34905", "tok")), \
+                 mock.patch.object(local_ops, "_agy_ls_call", side_effect=fake_ls):
+                res = local_ops.import_sessions_to_agy_cli("opencode", ["ses_1"], agy_dir=agy_dir, oc_data_dir=oc_data)
+            self.assertEqual(res["imported"], 1)
+            self.assertEqual(res["mode"], "native-ls-api")
+            create_calls = [c for c in calls if c[0] == "CreateConversation"]
+            self.assertEqual(len(create_calls), 1)
+            self.assertEqual(create_calls[0][1]["title"], "OC Session One")
+
+            # Case 2: No live LS -> fallback CLI has `--print-timeout 60s` BEFORE `-p <prompt>` and no `--model`
+            seen_cmds: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                seen_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout="OK", stderr="")
+
+            with mock.patch.object(local_ops, "HANDOFF_DIR", root / "handoffs"), \
+                 mock.patch.object(local_ops, "_discover_agy_ls", return_value=None), \
+                 mock.patch.object(local_ops, "_find_agy_bin", return_value="/usr/bin/agy"), \
+                 mock.patch("subprocess.run", side_effect=fake_run):
+                res2 = local_ops.import_sessions_to_agy_cli("opencode", ["ses_1"], agy_dir=agy_dir, oc_data_dir=oc_data)
+            self.assertEqual(res2["imported"], 1)
+            self.assertEqual(res2["mode"], "native-cli")
+            self.assertEqual(seen_cmds[0][1:3], ["--print-timeout", "60s"])
+            self.assertNotIn("--model", seen_cmds[0])
+            self.assertEqual(seen_cmds[0][-2], "-p")
 
 
 if __name__ == "__main__":

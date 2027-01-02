@@ -2016,6 +2016,131 @@ def is_t3_running() -> list[str]:
     return []
 
 
+def _stop_posix_patterns(patterns: tuple[str, ...], skip_tokens: tuple[str, ...] = ()) -> list[str]:
+    import signal
+    import time
+
+    my_pid = os.getpid()
+    stopped: list[str] = []
+    skip_all = ("aisync", "ai-sync", "pgrep", *skip_tokens)
+
+    def _find() -> list[tuple[int, str]]:
+        found: dict[int, str] = {}
+        for pattern in patterns:
+            flags = ["-fl", pattern] if sys.platform == "darwin" else ["-afl", pattern]
+            res = subprocess.run(["pgrep", *flags], capture_output=True, text=True, errors="replace")
+            if res.returncode != 0:
+                continue
+            for line in res.stdout.splitlines():
+                parts = line.strip().split(None, 1)
+                if len(parts) != 2:
+                    continue
+                try:
+                    pid = int(parts[0])
+                except ValueError:
+                    continue
+                if pid == my_pid:
+                    continue
+                low = parts[1].lower()
+                if any(tok in low for tok in skip_all):
+                    continue
+                found[pid] = pattern
+        return sorted(found.items())
+
+    for _ in range(10):
+        pids = _find()
+        if not pids:
+            break
+        for pid, pat in pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                stopped.append(pat)
+            except OSError:
+                pass
+        time.sleep(0.4)
+    for pid, pat in _find():
+        try:
+            os.kill(pid, signal.SIGKILL)
+            stopped.append(pat)
+        except OSError:
+            pass
+    return sorted(set(stopped))
+
+
+def stop_t3(log: LogFn | None = None) -> str:
+    """Stop running T3 Code service / desktop app cleanly."""
+    if os.name == "nt":
+        stopped = []
+        for img in ("T3 Code.exe", "t3.exe"):
+            r = subprocess.run(
+                ["taskkill", "/IM", img, "/T", "/F"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            if r.returncode == 0:
+                stopped.append(img)
+        msg = f"已停止 T3 Code（{', '.join(stopped)}）" if stopped else "未发现运行中的 T3 Code"
+        if log:
+            log(msg)
+        return msg
+
+    actions: list[str] = []
+    unit = Path.home() / ".config" / "systemd" / "user" / "t3code.service"
+    if sys.platform.startswith("linux") and unit.exists() and shutil.which("systemctl"):
+        r = subprocess.run(["systemctl", "--user", "stop", "t3code.service"], capture_output=True, text=True, timeout=20)
+        if r.returncode == 0:
+            actions.append("t3code.service")
+    t3_bin = shutil.which("t3")
+    if t3_bin and not actions:
+        try:
+            r = subprocess.run([t3_bin, "service", "stop"], capture_output=True, text=True, timeout=15)
+            if r.returncode == 0:
+                actions.append("t3 service")
+        except Exception:
+            pass
+    actions.extend(_stop_posix_patterns(("t3 __service-launcher", "t3 serve", "T3 Code")))
+    msg = f"已停止 T3 Code（{', '.join(sorted(set(actions)))}）" if actions else "T3 Code 当前未在运行"
+    if log:
+        log(msg)
+    return msg
+
+
+def start_t3(log: LogFn | None = None) -> str:
+    """Start T3 Code service / desktop app."""
+    t3_bin = shutil.which("t3") or (str(Path.home() / ".local" / "bin" / "t3") if os.name != "nt" else "")
+    if os.name == "nt":
+        if t3_bin and Path(t3_bin).exists():
+            subprocess.Popen([t3_bin, "up", "--yes"], creationflags=subprocess.CREATE_NO_WINDOW)
+            msg = f"已通过 `t3 up --yes` 重新拉起 T3 Code 服务：{t3_bin}"
+            if log:
+                log(msg)
+            return msg
+        raise RuntimeError("未找到 t3 命令，请手动重新打开 T3 Code。")
+    unit = Path.home() / ".config" / "systemd" / "user" / "t3code.service"
+    if sys.platform.startswith("linux") and unit.exists() and shutil.which("systemctl"):
+        r = subprocess.run(["systemctl", "--user", "start", "t3code.service"], capture_output=True, text=True, timeout=15)
+        if r.returncode == 0:
+            msg = "已重新拉起 t3code.service"
+            if log:
+                log(msg)
+            return msg
+    if t3_bin and Path(t3_bin).exists():
+        r = subprocess.run([t3_bin, "up", "--yes"], capture_output=True, text=True, timeout=30)
+        if r.returncode == 0:
+            msg = f"已通过 `t3 up --yes` 重新拉起 T3 Code 后台服务：{t3_bin}"
+            if log:
+                log(msg)
+            return msg
+        raise RuntimeError(f"拉起 T3 Code 失败：{r.stderr.strip() or r.stdout.strip()}")
+    if sys.platform == "darwin" and Path("/Applications/T3 Code.app").exists():
+        subprocess.Popen(["open", "-a", "T3 Code"])
+        msg = "已重新打开 T3 Code.app"
+        if log:
+            log(msg)
+        return msg
+    raise RuntimeError("未找到 T3 Code 启动入口，请手动重新打开。")
+
+
 def backup_t3_state(t3_dir: Path, dst_root: Path | None = None) -> Path:
     ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     root = dst_root if dst_root is not None else (BACKUP_ROOT / ts / "t3")
@@ -2327,6 +2452,81 @@ def is_opencode_running() -> list[str]:
                         break
         return sorted(set(hits))
     return []
+
+
+def stop_opencode(log: LogFn | None = None) -> str:
+    """Stop running OpenCode CLI / serve / desktop processes cleanly."""
+    if os.name == "nt":
+        stopped = []
+        for img in ("OpenCode.exe", "opencode-cli.exe", "opencode.exe"):
+            r = subprocess.run(
+                ["taskkill", "/IM", img, "/T", "/F"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            if r.returncode == 0:
+                stopped.append(img)
+        msg = f"已停止 OpenCode（{', '.join(stopped)}）" if stopped else "未发现运行中的 OpenCode"
+        if log:
+            log(msg)
+        return msg
+
+    actions: list[str] = []
+    if sys.platform.startswith("linux") and shutil.which("systemctl"):
+        for uname in ("opencode-background.service", "opencode.service"):
+            unit = Path.home() / ".config" / "systemd" / "user" / uname
+            if unit.exists():
+                r = subprocess.run(["systemctl", "--user", "stop", uname], capture_output=True, text=True, timeout=20)
+                if r.returncode == 0:
+                    actions.append(uname)
+    oc_bin = shutil.which("opencode") or str(Path.home() / ".local" / "bin" / "opencode")
+    if Path(oc_bin).exists() and not actions:
+        try:
+            r = subprocess.run([oc_bin, "service", "stop"], capture_output=True, text=True, timeout=15)
+            if r.returncode == 0:
+                actions.append("opencode service")
+        except Exception:
+            pass
+    actions.extend(_stop_posix_patterns(("opencode-cli", "opencode serve", "/opencode"), skip_tokens=("opencode-pty",)))
+    msg = f"已停止 OpenCode（{', '.join(sorted(set(actions)))}）" if actions else "OpenCode 当前未在运行"
+    if log:
+        log(msg)
+    return msg
+
+
+def start_opencode(log: LogFn | None = None) -> str:
+    """Start OpenCode background service / desktop app."""
+    if sys.platform.startswith("linux") and shutil.which("systemctl"):
+        for uname in ("opencode-background.service", "opencode.service"):
+            unit = Path.home() / ".config" / "systemd" / "user" / uname
+            if unit.exists():
+                r = subprocess.run(["systemctl", "--user", "start", uname], capture_output=True, text=True, timeout=15)
+                if r.returncode == 0:
+                    msg = f"已重新拉起 {uname}"
+                    if log:
+                        log(msg)
+                    return msg
+    oc_bin = shutil.which("opencode") or str(Path.home() / ".local" / "bin" / "opencode")
+    if Path(oc_bin).exists():
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        subprocess.Popen(
+            [oc_bin, "service", "start"],
+            start_new_session=(os.name != "nt"),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+        )
+        msg = f"已重新拉起 OpenCode 服务：{oc_bin}"
+        if log:
+            log(msg)
+        return msg
+    if sys.platform == "darwin" and Path("/Applications/OpenCode.app").exists():
+        subprocess.Popen(["open", "-a", "OpenCode"])
+        msg = "已重新打开 OpenCode.app"
+        if log:
+            log(msg)
+        return msg
+    raise RuntimeError("未找到 OpenCode 启动入口，请手动重新打开。")
 
 
 def _query_opencode_counts(db_path: Path) -> tuple[int, int, int, int, list[str]]:
@@ -3111,88 +3311,118 @@ def find_orphans(agy_dir: Path) -> dict:
     }
 
 
-def cleanup_orphans(agy_dir: Path, force: bool = False, log: LogFn | None = None) -> dict:
-    """Backup then remove deleted/orphan summary rows, orphan subagents, annotations, and brain directories."""
-    running = is_antigravity_running()
-    if running and not force:
-        raise RuntimeError(
-            f"检测到 Antigravity 正在运行（{', '.join(running)}）。\n"
-            "请先完全退出 Antigravity 再清理（避免 SQLite WAL 写入冲突），或勾选「忽略运行中检查」。"
-        )
+def cleanup_orphans(
+    agy_dir: Path,
+    force: bool = False,
+    auto_restart: bool = False,
+    log: LogFn | None = None,
+) -> dict:
+    """Backup then remove deleted/orphan summary rows, orphan subagents, annotations, and brain directories.
 
+    When only orphan annotations or brain directories exist (no SQLite DB writes needed),
+    cleans safely online without requiring Antigravity to exit. When SQLite writes are needed
+    and Antigravity is running, supports `auto_restart=True` to stop -> clean -> restart.
+    """
     info = find_orphans(agy_dir)
     if not (info["orphan_anns"] or info["orphan_brains"] or info["orphan_summaries"] or info["orphan_subagents"]):
         if log:
             log("扫描完成：没有发现已删除或孤儿残留会话。")
         return {"removed_summaries": 0, "removed_subagents": 0, "removed_anns": 0, "removed_brains": 0}
 
-    backup_dir = backup_local_state(agy_dir)
-    if log:
-        log(f"清理前已自动备份到：{backup_dir}")
+    needs_db_write = bool(info["orphan_summaries"] or info["orphan_subagents"])
+    running = is_antigravity_running() if needs_db_write else []
+    was_running = False
+    if running and not force:
+        if not auto_restart:
+            raise RuntimeError(
+                f"检测到 Antigravity 正在运行（{', '.join(running)}）。\n"
+                "请先完全退出 Antigravity 再清理（避免 SQLite WAL 写入冲突），或选择自动关闭重拉。"
+            )
+        stop_antigravity(log=log)
+        was_running = True
 
-    removed_subagents = 0
-    conv_dir = agy_dir / CONVS_DIR
-    orphan_sub_ids = [r[0] for r in info["orphan_subagents"]]
-    for cid in orphan_sub_ids:
-        removed_any = False
-        for suffix in (".db", ".db-wal", ".db-shm", ".db-journal", ".pb"):
-            fp = conv_dir / f"{cid}{suffix}"
-            if fp.exists():
+    try:
+        backup_dir = backup_local_state(agy_dir)
+        if log:
+            log(f"清理前已自动备份到：{backup_dir}")
+
+        removed_subagents = 0
+        conv_dir = agy_dir / CONVS_DIR
+        orphan_sub_ids = [r[0] for r in info["orphan_subagents"]]
+        for cid in orphan_sub_ids:
+            removed_any = False
+            for suffix in (".db", ".db-wal", ".db-shm", ".db-journal", ".pb"):
+                fp = conv_dir / f"{cid}{suffix}"
+                if fp.exists():
+                    try:
+                        fp.unlink()
+                        if suffix in (".db", ".pb"):
+                            removed_any = True
+                    except OSError:
+                        pass
+            if removed_any:
+                removed_subagents += 1
+
+        removed_anns = 0
+        for p in info["orphan_anns"]:
+            try:
+                p.unlink()
+                removed_anns += 1
+            except OSError:
+                pass
+
+        removed_brains = 0
+        if info["orphan_brains"]:
+            br_bak = backup_dir / "orphan_brains"
+            br_bak.mkdir(parents=True, exist_ok=True)
+            for p in info["orphan_brains"]:
                 try:
-                    fp.unlink()
-                    if suffix in (".db", ".pb"):
-                        removed_any = True
+                    shutil.copytree(p, br_bak / p.name, dirs_exist_ok=True)
                 except OSError:
                     pass
-        if removed_any:
-            removed_subagents += 1
-
-    removed_anns = 0
-    for p in info["orphan_anns"]:
-        try:
-            p.unlink()
-            removed_anns += 1
-        except OSError:
-            pass
-
-    removed_brains = 0
-    for p in info["orphan_brains"]:
-        try:
-            shutil.rmtree(p)
-            removed_brains += 1
-        except OSError:
-            pass
-
-    removed_summaries = 0
-    sum_db = agy_dir / SUMMARIES_DB
-    bad_ids = [r[0] for r in info["orphan_summaries"]] + orphan_sub_ids
-    if sum_db.exists() and bad_ids:
-        with contextlib.closing(sqlite3.connect(sum_db, timeout=30)) as con:
-            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-            for cid in bad_ids:
-                cur = con.execute("DELETE FROM conversation_summaries WHERE conversation_id = ?", (cid,))
-                if cid not in orphan_sub_ids:
-                    removed_summaries += cur.rowcount
-                if "conversation_parents" in tables:
-                    con.execute("DELETE FROM conversation_parents WHERE conversation_id = ?", (cid,))
-            if "conversations_fts" in tables:
                 try:
-                    con.execute("INSERT INTO conversations_fts(conversations_fts) VALUES('rebuild')")
-                except sqlite3.Error:
+                    shutil.rmtree(p)
+                    removed_brains += 1
+                except OSError:
                     pass
-            con.commit()
 
-    if log:
-        log(
-            f"清理完成：移除孤儿索引 {removed_summaries} 条，无父节点子代理 {removed_subagents} 个，"
-            f"孤儿标题注解 {removed_anns} 个，孤儿 brain 目录 {removed_brains} 个。"
-        )
-    return {
-        "removed_summaries": removed_summaries,
-        "removed_subagents": removed_subagents,
-        "removed_anns": removed_anns,
-        "removed_brains": removed_brains,
-    }
+        removed_summaries = 0
+        sum_db = agy_dir / SUMMARIES_DB
+        bad_ids = [r[0] for r in info["orphan_summaries"]] + orphan_sub_ids
+        if sum_db.exists() and bad_ids:
+            with contextlib.closing(sqlite3.connect(sum_db, timeout=30)) as con:
+                tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                for cid in bad_ids:
+                    cur = con.execute("DELETE FROM conversation_summaries WHERE conversation_id = ?", (cid,))
+                    if cid not in orphan_sub_ids:
+                        removed_summaries += cur.rowcount
+                    if "conversation_parents" in tables:
+                        con.execute("DELETE FROM conversation_parents WHERE conversation_id = ?", (cid,))
+                if "conversations_fts" in tables:
+                    try:
+                        con.execute("INSERT INTO conversations_fts(conversations_fts) VALUES('rebuild')")
+                    except sqlite3.Error:
+                        pass
+                con.commit()
+
+        if log:
+            log(
+                f"清理完成：移除孤儿索引 {removed_summaries} 条，无父节点子代理 {removed_subagents} 个，"
+                f"孤儿标题注解 {removed_anns} 个，孤儿 brain 目录 {removed_brains} 个。"
+            )
+        return {
+            "removed_summaries": removed_summaries,
+            "removed_subagents": removed_subagents,
+            "removed_anns": removed_anns,
+            "removed_brains": removed_brains,
+        }
+    finally:
+        if was_running and auto_restart:
+            try:
+                start_antigravity(agy_dir=agy_dir, log=log)
+            except Exception as exc:
+                if log:
+                    log(f"[Antigravity 清理] 自动重新拉起失败：{exc}")
 
 
 def _prune_staged_summaries(db_path: Path, valid_ids: set[str], agy_dir: Path | None = None) -> int:

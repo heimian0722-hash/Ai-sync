@@ -308,9 +308,17 @@ def find_t3_orphans(t3_dir: Path) -> dict[str, object]:
     }
 
 
-def cleanup_t3_orphans(t3_dir: Path, force: bool = False, log: LogFn | None = None) -> dict[str, int]:
+def cleanup_t3_orphans(
+    t3_dir: Path,
+    force: bool = False,
+    auto_restart: bool = False,
+    log: LogFn | None = None,
+) -> dict[str, int]:
     running = core.is_t3_running()
-    if running and not force:
+    was_running = bool(running)
+    if running and auto_restart:
+        core.stop_t3(log=log)
+    elif running and not force:
         raise RuntimeError(f"检测到 T3 Code 正在运行（{', '.join(running)}），请先停止后再清理。")
     db_path = t3_dir / core.T3_DB_REL
     if not db_path.exists():
@@ -405,6 +413,12 @@ def cleanup_t3_orphans(t3_dir: Path, force: bool = False, log: LogFn | None = No
 
     if log:
         log(f"[T3 清理完成] 已移除已删除线程 {removed_threads} 个（关联行 {removed_rows} 条）、已删除项目 {removed_projects} 个。")
+    if auto_restart and was_running:
+        try:
+            core.start_t3(log=log)
+        except Exception as exc:
+            if log:
+                log(f"[警告] T3 清理完成，但自动拉起失败：{exc}")
     return {
         "removed_threads": removed_threads,
         "removed_rows": removed_rows,
@@ -472,9 +486,17 @@ def find_opencode_orphans(oc_data_dir: Path) -> dict[str, object]:
     }
 
 
-def cleanup_opencode_orphans(oc_data_dir: Path, force: bool = False, log: LogFn | None = None) -> dict[str, int]:
+def cleanup_opencode_orphans(
+    oc_data_dir: Path,
+    force: bool = False,
+    auto_restart: bool = False,
+    log: LogFn | None = None,
+) -> dict[str, int]:
     running = core.is_opencode_running()
-    if running and not force:
+    was_running = bool(running)
+    if running and auto_restart:
+        core.stop_opencode(log=log)
+    elif running and not force:
         raise RuntimeError(f"检测到 OpenCode 正在运行（{', '.join(running)}），请先退出后再清理。")
     db_path = oc_data_dir / core.OPENCODE_DB_NAME
     ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -531,6 +553,12 @@ def cleanup_opencode_orphans(oc_data_dir: Path, force: bool = False, log: LogFn 
             f"[OpenCode 清理完成] 孤儿消息 {removed_msgs} 条 / 分片 {removed_parts} 条 / "
             f"无引用 blob {removed_blobs} 个 / 日志文件 {removed_logs} 个。"
         )
+    if auto_restart and was_running:
+        try:
+            core.start_opencode(log=log)
+        except Exception as exc:
+            if log:
+                log(f"[警告] OpenCode 清理完成，但自动拉起失败：{exc}")
     return {
         "removed_messages": removed_msgs,
         "removed_parts": removed_parts,
@@ -549,17 +577,126 @@ def _safe_slug(text: str, max_len: int = 40) -> str:
     return (cleaned[:max_len] or "session").rstrip("-. ")
 
 
+def _last_jsonl_message_ts(path: Path) -> str:
+    """Return the latest actual message timestamp inside a Claude/Codex/DeepSeek JSONL file."""
+    best_ep = 0.0
+    best_iso = ""
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                ts = ""
+                if obj.get("type") == "response_item" and isinstance(obj.get("payload"), dict):
+                    if str(obj["payload"].get("role") or "").lower() in ("user", "assistant"):
+                        ts = str(obj.get("timestamp") or "")
+                elif isinstance(obj.get("message"), dict):
+                    if str(obj["message"].get("role") or "").lower() in ("user", "assistant"):
+                        ts = str(obj.get("timestamp") or "")
+                elif str(obj.get("role") or "").lower() in ("user", "assistant", "human"):
+                    ts = str(obj.get("timestamp") or obj.get("created_at") or "")
+                if ts:
+                    ep = _parse_ts_epoch(ts)
+                    if ep > best_ep:
+                        best_ep = ep
+                        best_iso = ts
+    except OSError:
+        pass
+    return best_iso
+
+
+def _last_json_session_ts(path: Path) -> str:
+    """Return the latest actual message timestamp inside a JSON session file (preferring messages[*].timestamp)."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return ""
+    msgs = data.get("messages") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    best_ep = 0.0
+    best_iso = ""
+    if isinstance(msgs, list):
+        for m in msgs:
+            if not isinstance(m, dict):
+                continue
+            ts = str(m.get("timestamp") or m.get("created_at") or "")
+            if ts:
+                ep = _parse_ts_epoch(ts)
+                if ep > best_ep:
+                    best_ep = ep
+                    best_iso = ts
+    if best_iso:
+        return best_iso
+    if isinstance(data, dict) and data.get("updated_at"):
+        return str(data["updated_at"])
+    return ""
+
+
+def _last_agy_transcript_ts(tx_path: Path) -> str:
+    """Return latest USER_INPUT / PLANNER_RESPONSE created_at from AGY transcript.jsonl."""
+    if not tx_path.exists():
+        return ""
+    best_ep = 0.0
+    best_iso = ""
+    try:
+        for line in tx_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            src = str(obj.get("source") or obj.get("role") or "").upper()
+            typ = str(obj.get("type") or "").upper()
+            if not (src in ("USER", "HUMAN", "USER_EXPLICIT") or typ == "USER_INPUT" or (src in ("MODEL", "ASSISTANT") and (not typ or typ == "PLANNER_RESPONSE"))):
+                continue
+            ts = str(obj.get("created_at") or "")
+            if ts:
+                ep = _parse_ts_epoch(ts)
+                if ep > best_ep:
+                    best_ep = ep
+                    best_iso = ts
+    except OSError:
+        pass
+    return best_iso
+
+
+def _resolve_actual_last_ep(turns: list[dict[str, str]], fallback_meta_ts: str) -> tuple[float, str]:
+    """Always prefer the actual latest dialogue turn timestamp over file/metadata updated_at."""
+    best_ep = 0.0
+    best_iso = ""
+    for t in turns:
+        ts = str(t.get("created_at") or "").strip()
+        if ts:
+            ep = _parse_ts_epoch(ts)
+            if ep > best_ep:
+                best_ep = ep
+                best_iso = ts
+    if best_ep > 0.0:
+        return best_ep, best_iso
+    fb_ep = _parse_ts_epoch(fallback_meta_ts)
+    return fb_ep, fallback_meta_ts
+
+
 def list_agent_sessions(
     agent: str,
     agy_dir: Path | None = None,
     t3_dir: Path | None = None,
     oc_data_dir: Path | None = None,
+    home: Path | None = None,
 ) -> list[dict[str, object]]:
     items: list[dict[str, object]] = []
     if agent == "agy":
         base = agy_dir or core.default_antigravity_dir()
         sum_db = base / core.SUMMARIES_DB
-        valid = core.get_valid_conv_ids(base)
+        # Only include top-level user conversations; exclude subagent internal trajectories
+        cls = core._classify_conversations(base)
+        top_ids = cls["top_ids"]
         titles: dict[str, tuple[str, str]] = {}
         if sum_db.exists():
             try:
@@ -570,20 +707,24 @@ def list_agent_sessions(
                         titles[str(cid)] = (str(title or ""), str(mtime or ""))
             except sqlite3.Error:
                 pass
-        for cid in valid:
+        for cid in top_ids:
             ann = base / "annotations" / f"{cid}.pbtxt"
             title, mtime = titles.get(cid, ("", ""))
             if not title and ann.exists():
                 title = core.parse_pbtxt_title(ann)
+            # Skip unnamed hex-only stub conversations with no title anywhere
+            if not title:
+                continue
             tx = base / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+            actual_ts = _last_agy_transcript_ts(tx) or mtime
             items.append({
                 "agent": "agy",
                 "id": cid,
-                "title": title or cid[:8],
-                "updated_at": mtime,
+                "title": title,
+                "updated_at": actual_ts,
                 "has_transcript": tx.exists(),
             })
-        items.sort(key=lambda x: str(x["updated_at"]), reverse=True)
+        items.sort(key=lambda x: _parse_ts_epoch(str(x["updated_at"])), reverse=True)
         return items
 
     if agent == "t3":
@@ -594,19 +735,31 @@ def list_agent_sessions(
         try:
             with contextlib.closing(sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=10)) as con:
                 tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                msg_max: dict[str, str] = {}
+                if "orchestration_v2_projection_messages" in tables:
+                    for tid, mts in con.execute(
+                        "SELECT thread_id, MAX(created_at) FROM orchestration_v2_projection_messages "
+                        "WHERE role IN ('user', 'assistant') GROUP BY thread_id"
+                    ).fetchall():
+                        if mts:
+                            msg_max[str(tid)] = str(mts)
                 if "orchestration_v2_projection_threads" in tables:
                     for tid, title, upd in con.execute(
                         "SELECT thread_id, title, updated_at FROM orchestration_v2_projection_threads "
-                        "WHERE deleted_at IS NULL ORDER BY updated_at DESC"
+                        "WHERE deleted_at IS NULL"
                     ).fetchall():
+                        tid_s = str(tid)
+                        # Prefer actual last message time over thread metadata updated_at (immune to settle/unsettle)
+                        actual_ts = msg_max.get(tid_s) or str(upd or "")
                         items.append({
                             "agent": "t3",
-                            "id": str(tid),
-                            "title": str(title or str(tid)[:8]),
-                            "updated_at": str(upd or ""),
+                            "id": tid_s,
+                            "title": str(title or tid_s[:8]),
+                            "updated_at": actual_ts,
                         })
         except sqlite3.Error:
             pass
+        items.sort(key=lambda x: _parse_ts_epoch(str(x["updated_at"])), reverse=True)
         return items
 
     if agent == "opencode":
@@ -616,31 +769,43 @@ def list_agent_sessions(
             return []
         try:
             with contextlib.closing(sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=10)) as con:
+                tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                msg_max_ms: dict[str, float] = {}
+                if "session_message" in tables:
+                    for sid, mts in con.execute(
+                        "SELECT session_id, MAX(time_created) FROM session_message "
+                        "WHERE type IN ('user', 'assistant') GROUP BY session_id"
+                    ).fetchall():
+                        if isinstance(mts, (int, float)) and mts > 0:
+                            msg_max_ms[str(sid)] = float(mts)
                 for sid, title, upd in con.execute(
-                    "SELECT id, title, time_updated FROM session_v2 ORDER BY time_updated DESC"
+                    "SELECT id, title, time_updated FROM session_v2"
                 ).fetchall():
+                    sid_s = str(sid)
+                    raw_ts = msg_max_ms.get(sid_s) or (float(upd) if isinstance(upd, (int, float)) and upd > 0 else 0.0)
                     ts_str = ""
-                    if isinstance(upd, (int, float)) and upd > 0:
-                        sec = upd / 1000.0 if upd > 1e12 else upd
+                    if raw_ts > 0:
+                        sec = raw_ts / 1000.0 if raw_ts > 1e12 else raw_ts
                         ts_str = dt.datetime.fromtimestamp(sec, tz=dt.timezone.utc).isoformat()
                     items.append({
                         "agent": "opencode",
-                        "id": str(sid),
-                        "title": str(title or str(sid)[:8]),
+                        "id": sid_s,
+                        "title": str(title or sid_s[:8]),
                         "updated_at": ts_str,
                     })
         except sqlite3.Error:
             pass
+        items.sort(key=lambda x: _parse_ts_epoch(str(x["updated_at"])), reverse=True)
         return items
 
     if agent == "claude":
-        return _list_claude_sessions(home=None)
+        return _list_claude_sessions(home=home)
 
     if agent == "codex":
-        return _list_codex_sessions(home=None)
+        return _list_codex_sessions(home=home)
 
     if agent == "deepseek":
-        return _list_deepseek_sessions(home=None)
+        return _list_deepseek_sessions(home=home)
 
     return []
 
@@ -676,6 +841,10 @@ def _read_jsonl_first_title(path: Path, fallback: str) -> str:
                     continue
                 if obj.get("type") == "summary" and isinstance(obj.get("summary"), str) and obj["summary"].strip():
                     return obj["summary"].strip()[:60]
+                if obj.get("type") == "session_meta" and isinstance(obj.get("payload"), dict):
+                    stitle = str(obj["payload"].get("title") or "").strip()
+                    if stitle:
+                        return stitle[:60]
                 msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
                 role = str(msg.get("role") or obj.get("type") or "").lower()
                 if role in ("user", "human"):
@@ -706,7 +875,7 @@ def _list_claude_sessions(home: Path | None = None) -> list[dict[str, object]]:
                 continue
             if st.st_size == 0:
                 continue
-            upd = dt.datetime.fromtimestamp(st.st_mtime, tz=dt.timezone.utc).isoformat()
+            upd = _last_jsonl_message_ts(jf) or dt.datetime.fromtimestamp(st.st_mtime, tz=dt.timezone.utc).isoformat()
             items.append({
                 "agent": "claude",
                 "id": str(jf),
@@ -714,7 +883,7 @@ def _list_claude_sessions(home: Path | None = None) -> list[dict[str, object]]:
                 "updated_at": upd,
                 "variant": base.name,
             })
-    items.sort(key=lambda x: str(x["updated_at"]), reverse=True)
+    items.sort(key=lambda x: _parse_ts_epoch(str(x["updated_at"])), reverse=True)
     return items
 
 
@@ -747,6 +916,27 @@ def _extract_claude_turns(session_path: str, mode: str) -> list[dict[str, str]]:
     return turns
 
 
+def _is_t3_managed_or_junk_codex(path: Path, title: str) -> bool:
+    """Return True if a Codex rollout file is an internal T3 provider fragment or system preamble."""
+    t_low = (title or "").strip().lower()
+    if not t_low or t_low.startswith(
+        ("# agents.md", "<environment_context>", "<instructions>", "<system", "[user attached", "|")
+    ):
+        return True
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            first_line = fh.readline().strip()
+            if first_line:
+                obj = json.loads(first_line)
+                if obj.get("type") == "session_meta" and isinstance(obj.get("payload"), dict):
+                    cwd = str(obj["payload"].get("cwd") or "").replace("\\", "/").lower()
+                    if "/.t3/" in cwd or cwd.endswith("/.t3"):
+                        return True
+    except Exception:
+        pass
+    return False
+
+
 def _list_codex_sessions(home: Path | None = None) -> list[dict[str, object]]:
     items: list[dict[str, object]] = []
     for base in detect_agent_variant_dirs("codex", home=home):
@@ -760,15 +950,18 @@ def _list_codex_sessions(home: Path | None = None) -> list[dict[str, object]]:
                 continue
             if st.st_size == 0:
                 continue
-            upd = dt.datetime.fromtimestamp(st.st_mtime, tz=dt.timezone.utc).isoformat()
+            title = _read_jsonl_first_title(jf, jf.stem[:16])
+            if _is_t3_managed_or_junk_codex(jf, title):
+                continue
+            upd = _last_jsonl_message_ts(jf) or dt.datetime.fromtimestamp(st.st_mtime, tz=dt.timezone.utc).isoformat()
             items.append({
                 "agent": "codex",
                 "id": str(jf),
-                "title": _read_jsonl_first_title(jf, jf.stem[:16]),
+                "title": title,
                 "updated_at": upd,
                 "variant": base.name,
             })
-    items.sort(key=lambda x: str(x["updated_at"]), reverse=True)
+    items.sort(key=lambda x: _parse_ts_epoch(str(x["updated_at"])), reverse=True)
     return items
 
 
@@ -798,6 +991,18 @@ def _extract_codex_turns(session_path: str, mode: str) -> list[dict[str, str]]:
     return turns
 
 
+def _read_json_session_title(path: Path, fallback: str) -> str:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(data, dict):
+            t = str(data.get("title") or "").strip()
+            if t:
+                return t
+    except Exception:
+        pass
+    return fallback
+
+
 def _list_deepseek_sessions(home: Path | None = None) -> list[dict[str, object]]:
     items: list[dict[str, object]] = []
     for base in detect_agent_variant_dirs("deepseek", home=home):
@@ -811,8 +1016,13 @@ def _list_deepseek_sessions(home: Path | None = None) -> list[dict[str, object]]
                     continue
                 if st.st_size == 0:
                     continue
-                title = _read_jsonl_first_title(fp, fp.stem[:16]) if fp.suffix == ".jsonl" else fp.stem[:24]
-                upd = dt.datetime.fromtimestamp(st.st_mtime, tz=dt.timezone.utc).isoformat()
+                title = (
+                    _read_jsonl_first_title(fp, fp.stem[:16])
+                    if fp.suffix == ".jsonl"
+                    else _read_json_session_title(fp, fp.stem[:24])
+                )
+                msg_ts = _last_jsonl_message_ts(fp) if fp.suffix == ".jsonl" else _last_json_session_ts(fp)
+                upd = msg_ts or dt.datetime.fromtimestamp(st.st_mtime, tz=dt.timezone.utc).isoformat()
                 items.append({
                     "agent": "deepseek",
                     "id": str(fp),
@@ -820,7 +1030,7 @@ def _list_deepseek_sessions(home: Path | None = None) -> list[dict[str, object]]
                     "updated_at": upd,
                     "variant": base.name,
                 })
-    items.sort(key=lambda x: str(x["updated_at"]), reverse=True)
+    items.sort(key=lambda x: _parse_ts_epoch(str(x["updated_at"])), reverse=True)
     return items
 
 
@@ -1041,6 +1251,12 @@ def _extract_opencode_turns(oc_data_dir: Path, sid: str, mode: str) -> list[dict
                     text = data_raw.strip()
             if not text:
                 continue
+            if mode == "compact" and (
+                text.startswith("Code Mode catalog updated.")
+                or "<mcp_instructions>" in text[:400]
+                or "Instructions from:" in text[:400]
+            ):
+                continue
             if mode == "compact" and len(text) > 3000:
                 text = text[:3000] + "\n...(已截断)"
             ts_str = ""
@@ -1157,20 +1373,100 @@ def _parse_ts_ms(ts_str: str, fallback_ms: int) -> int:
         return fallback_ms
 
 
+def detect_default_opencode_project_dir(oc_data_dir: Path | None = None) -> str:
+    """Return the most recently used existing OpenCode project directory, or home fallback."""
+    db_path = (oc_data_dir or core.default_opencode_data_dir()) / core.OPENCODE_DB_NAME
+    if db_path.exists():
+        try:
+            with contextlib.closing(sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=5)) as con:
+                for (d,) in con.execute(
+                    "SELECT directory FROM session_v2 WHERE directory IS NOT NULL AND directory != '' "
+                    "ORDER BY time_updated DESC LIMIT 10"
+                ).fetchall():
+                    p = Path(str(d)).expanduser()
+                    if p.exists():
+                        return str(p)
+        except sqlite3.Error:
+            pass
+    return str(Path.home())
+
+
+def detect_installed_session_targets(
+    agy_dir: Path | None = None,
+    t3_dir: Path | None = None,
+    oc_data_dir: Path | None = None,
+    home: Path | None = None,
+) -> dict[str, bool]:
+    """Return presence map for each of the 6 target agents on this host."""
+    h = home or Path.home()
+    oc_base = oc_data_dir or core.default_opencode_data_dir()
+    t3_base = t3_dir or core.default_t3_dir()
+    return {
+        "opencode": (oc_base / core.OPENCODE_DB_NAME).exists() or bool(_find_opencode_bin()),
+        "t3": (t3_base / core.T3_DB_REL).exists(),
+        "claude": bool(detect_agent_variant_dirs("claude", home=h)),
+        "codex": bool(detect_agent_variant_dirs("codex", home=h)),
+        "deepseek": bool(detect_agent_variant_dirs("deepseek", home=h)),
+        "agy": bool(_find_agy_bin()),
+    }
+
+
+def _probe_opencode_defaults(oc_data_dir: Path | None, directory: str) -> tuple[str, dict[str, str]]:
+    """Read an existing projectID + model tuple from opencode.db for valid v2 session imports."""
+    default_model = {"id": "default", "providerID": "default", "variant": "default"}
+    db_path = (oc_data_dir or core.default_opencode_data_dir()) / core.OPENCODE_DB_NAME
+    if not db_path.exists():
+        return "global", default_model
+    try:
+        with contextlib.closing(sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=10)) as con:
+            row = None
+            if directory:
+                row = con.execute(
+                    "SELECT project_id, model FROM session_v2 WHERE directory = ? ORDER BY time_updated DESC LIMIT 1",
+                    (directory,),
+                ).fetchone()
+            if not row:
+                row = con.execute(
+                    "SELECT project_id, model FROM session_v2 ORDER BY time_updated DESC LIMIT 1"
+                ).fetchone()
+            if row:
+                proj_id = str(row[0] or "global")
+                model_val = default_model
+                if isinstance(row[1], str) and row[1].strip():
+                    try:
+                        parsed = json.loads(row[1])
+                        if isinstance(parsed, dict) and parsed.get("id") and parsed.get("providerID"):
+                            model_val = {
+                                "id": str(parsed["id"]),
+                                "providerID": str(parsed["providerID"]),
+                                "variant": str(parsed.get("variant") or "default"),
+                            }
+                    except Exception:
+                        pass
+                return proj_id, model_val
+    except sqlite3.Error:
+        pass
+    return "global", default_model
+
+
 def build_opencode_import_payload(
     title: str,
     turns: list[dict[str, str]],
     directory: str = "",
+    project_id: str = "global",
+    model: dict[str, str] | None = None,
 ) -> dict[str, object]:
     """Build an OpenCode v2 native session import JSON payload preserving title and order."""
     import secrets
     import time
 
+    zero_tokens = {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    use_model = model or {"id": "default", "providerID": "default", "variant": "default"}
     now_ms = int(time.time() * 1000)
     ses_id = f"ses_{secrets.token_hex(12)}"
     messages: list[dict[str, object]] = []
-    created_ms = now_ms
-    last_ms = now_ms
+    created_ms = 0
+    last_ms = 0
     prev_ms = now_ms - max(1, len(turns)) * 1000
 
     for idx, t in enumerate(turns):
@@ -1178,7 +1474,7 @@ def build_opencode_import_payload(
         if not txt:
             continue
         t_ms = _parse_ts_ms(str(t.get("created_at") or ""), prev_ms + (idx + 1) * 100)
-        if idx == 0:
+        if created_ms == 0:
             created_ms = t_ms
         last_ms = max(last_ms, t_ms)
         msg_id = f"msg_{secrets.token_hex(12)}"
@@ -1194,19 +1490,42 @@ def build_opencode_import_payload(
             messages.append({
                 "id": msg_id,
                 "type": "assistant",
-                "time": {"created": t_ms, "completed": t_ms + 1},
+                "time": {
+                    "created": t_ms,
+                    "firstToken": t_ms + 1,
+                    "streamed": t_ms + 2,
+                    "completed": t_ms + 3,
+                },
                 "agent": "build",
+                "model": use_model,
                 "content": [{"type": "text", "text": txt}],
                 "finish": "stop",
+                "cost": 0,
+                "tokens": zero_tokens,
             })
 
+    if created_ms == 0:
+        created_ms = now_ms
+    if last_ms == 0:
+        last_ms = created_ms
     target_dir = directory.strip() or str(Path.home())
     return {
         "info": {
             "id": ses_id,
-            "projectID": "global",
+            "projectID": project_id or "global",
+            "model": use_model,
+            "cost": 0,
+            "tokens": zero_tokens,
+            "outcome": "succeeded",
+            "time": {
+                "created": created_ms,
+                "updated": last_ms,
+                "busy": last_ms,
+                "idle": last_ms,
+                "viewed": last_ms,
+            },
             "title": (title or "Imported Session").strip(),
-            "time": {"created": created_ms, "updated": last_ms},
+            "permissions": [],
             "location": {"directory": target_dir},
         },
         "messages": messages,
@@ -1226,6 +1545,40 @@ def _find_opencode_bin() -> str:
     return ""
 
 
+def _parse_ts_epoch(ts_str: str) -> float:
+    if not ts_str:
+        return 0.0
+    try:
+        return dt.datetime.fromisoformat(str(ts_str).replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return 0.0
+
+
+def _index_existing_by_title(sessions: list[dict[str, object]]) -> dict[str, tuple[str, float]]:
+    """Map normalized title -> (session_id, updated_epoch), keeping the newest session per title."""
+    idx: dict[str, tuple[str, float]] = {}
+    for s in sessions:
+        key = str(s.get("title") or "").strip().lower()
+        if not key:
+            continue
+        ep = _parse_ts_epoch(str(s.get("updated_at") or ""))
+        prev = idx.get(key)
+        if prev is None or ep > prev[1]:
+            idx[key] = (str(s["id"]), ep)
+    return idx
+
+
+def _decide_same_title_action(sync_policy: str, src_ep: float, old_ep: float) -> str:
+    """Decide 'replace' vs 'skip' when a same-title session already exists in target."""
+    pol = (sync_policy or "newer").strip().lower()
+    if pol == "overwrite":
+        return "replace"
+    if pol == "skip":
+        return "skip"
+    # default 'newer': replace only when source actual message time is strictly newer
+    return "replace" if src_ep > old_ep else "skip"
+
+
 def import_sessions_to_opencode(
     source_agent: str,
     session_ids: list[str],
@@ -1234,9 +1587,14 @@ def import_sessions_to_opencode(
     oc_data_dir: Path | None = None,
     mode: str = "compact",
     directory: str = "",
+    sync_policy: str = "newer",
+    home: Path | None = None,
     log: LogFn | None = None,
 ) -> dict[str, object]:
-    """Convert selected sessions into OpenCode v2 JSON and import via native `opencode session import`."""
+    """Convert selected sessions into OpenCode v2 JSON and import via native `opencode session import`.
+
+    Same-title sessions are replaced only when the source session is newer; older/equal ones are skipped.
+    """
     if not session_ids:
         raise ValueError("请先选择至少 1 条会话。")
     oc_bin = _find_opencode_bin()
@@ -1245,36 +1603,50 @@ def import_sessions_to_opencode(
 
     all_meta = {
         str(s["id"]): s
-        for s in list_agent_sessions(source_agent, agy_dir=agy_dir, t3_dir=t3_dir, oc_data_dir=oc_data_dir)
+        for s in list_agent_sessions(source_agent, agy_dir=agy_dir, t3_dir=t3_dir, oc_data_dir=oc_data_dir, home=home)
     }
+    existing_map = _index_existing_by_title(
+        list_agent_sessions("opencode", oc_data_dir=oc_data_dir)
+    )
     target_dir = directory.strip() or str(Path.home())
+    proj_id, use_model = _probe_opencode_defaults(oc_data_dir, target_dir)
     imported_titles: list[str] = []
+    replaced_titles: list[str] = []
+    skipped_titles: list[str] = []
     errors: list[str] = []
 
     import tempfile
     with tempfile.TemporaryDirectory(prefix="ai_sync_oc_imp_") as tmp:
         for sid in session_ids:
-            meta = all_meta.get(sid, {"id": sid, "title": sid[:8]})
+            meta = all_meta.get(sid, {"id": sid, "title": sid[:8], "updated_at": ""})
             title = str(meta.get("title") or sid[:8])
-            if source_agent == "agy":
-                turns = _extract_agy_turns(agy_dir or core.default_antigravity_dir(), sid, mode)
-            elif source_agent == "t3":
-                turns = _extract_t3_turns(t3_dir or core.default_t3_dir(), sid, mode)
-            elif source_agent == "opencode":
-                turns = _extract_opencode_turns(oc_data_dir or core.default_opencode_data_dir(), sid, mode)
-            elif source_agent == "claude":
-                turns = _extract_claude_turns(sid, mode)
-            elif source_agent == "codex":
-                turns = _extract_codex_turns(sid, mode)
-            elif source_agent == "deepseek":
-                turns = _extract_deepseek_turns(sid, mode)
-            else:
-                raise ValueError(f"不支持的源 Agent：{source_agent}")
+            title_key = title.strip().lower()
+            turns = _extract_turns_for_agent(
+                source_agent, sid, mode, agy_dir=agy_dir, t3_dir=t3_dir, oc_data_dir=oc_data_dir
+            )
             if not turns:
                 errors.append(f"{title}: 未提取到有效对话内容")
                 continue
 
-            payload = build_opencode_import_payload(title=title, turns=turns, directory=target_dir)
+            src_ep, _ = _resolve_actual_last_ep(turns, str(meta.get("updated_at") or ""))
+
+            old_entry = existing_map.get(title_key)
+            old_id = ""
+            if old_entry is not None:
+                old_id, old_ep = old_entry
+                if _decide_same_title_action(sync_policy, src_ep, old_ep) == "skip":
+                    skipped_titles.append(title)
+                    if log:
+                        log(f"[OpenCode 跳过] {title}（策略：{sync_policy}，目标已存在同名会话）")
+                    continue
+
+            payload = build_opencode_import_payload(
+                title=title,
+                turns=turns,
+                directory=target_dir,
+                project_id=proj_id,
+                model=use_model,
+            )
             jf = Path(tmp) / f"{_safe_slug(title)}-{sid[:8]}.json"
             jf.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
             cmd = [oc_bin, "session", "import", str(jf), "--directory", target_dir]
@@ -1284,9 +1656,33 @@ def import_sessions_to_opencode(
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
             if res.returncode == 0:
+                # Preserve exact original created/updated timestamps in opencode.db
+                try:
+                    oc_db = (oc_data_dir or core.default_opencode_data_dir()) / core.OPENCODE_DB_NAME
+                    if oc_db.exists():
+                        imp_id = str(payload["info"]["id"])
+                        t_info = payload["info"]["time"]
+                        with contextlib.closing(sqlite3.connect(oc_db, timeout=15)) as con:
+                            con.execute(
+                                "UPDATE session_v2 SET time_created=?, time_updated=?, time_idle=?, time_viewed=? WHERE id=?",
+                                (t_info["created"], t_info["updated"], t_info["updated"], t_info["updated"], imp_id),
+                            )
+                            con.commit()
+                except sqlite3.Error:
+                    pass
+                # Only delete the older duplicate session AFTER the new import succeeds!
+                if old_id:
+                    subprocess.run(
+                        [oc_bin, "session", "delete", old_id],
+                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
+                        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                    )
                 imported_titles.append(title)
+                if old_id:
+                    replaced_titles.append(title)
                 if log:
-                    log(f"[OpenCode 原生导入] 成功：{title}（{len(payload['messages'])} 条消息，{mode}）")
+                    act = "覆盖更新" if old_id else "导入"
+                    log(f"[OpenCode 原生{act}] 成功：{title}（{len(payload['messages'])} 条消息，{mode}）")
             else:
                 err = (res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}")[:200]
                 errors.append(f"{title}: {err}")
@@ -1295,7 +1691,1234 @@ def import_sessions_to_opencode(
 
     return {
         "imported": len(imported_titles),
+        "replaced": len(replaced_titles),
+        "skipped": skipped_titles,
         "titles": imported_titles,
         "errors": errors,
         "directory": target_dir,
+    }
+
+
+def _extract_turns_for_agent(
+    agent: str,
+    sid: str,
+    mode: str,
+    agy_dir: Path | None = None,
+    t3_dir: Path | None = None,
+    oc_data_dir: Path | None = None,
+) -> list[dict[str, str]]:
+    if agent == "agy":
+        return _extract_agy_turns(agy_dir or core.default_antigravity_dir(), sid, mode)
+    if agent == "t3":
+        return _extract_t3_turns(t3_dir or core.default_t3_dir(), sid, mode)
+    if agent == "opencode":
+        return _extract_opencode_turns(oc_data_dir or core.default_opencode_data_dir(), sid, mode)
+    if agent == "claude":
+        return _extract_claude_turns(sid, mode)
+    if agent == "codex":
+        return _extract_codex_turns(sid, mode)
+    if agent == "deepseek":
+        return _extract_deepseek_turns(sid, mode)
+    raise ValueError(f"不支持的源 Agent：{agent}")
+
+
+def _find_t3_bin() -> str:
+    found = shutil.which("t3")
+    if found:
+        return found
+    for cand in (Path.home() / ".local" / "bin" / "t3",):
+        if cand.exists():
+            return str(cand)
+    return ""
+
+
+def _find_agy_bin() -> str:
+    found = shutil.which("agy")
+    if found:
+        return found
+    for cand in (Path.home() / ".local" / "bin" / "agy",):
+        if cand.exists():
+            return str(cand)
+    return ""
+
+
+def _get_default_t3_project_id(t3_dir: Path) -> str:
+    db_path = t3_dir / core.T3_DB_REL
+    if not db_path.exists():
+        return ""
+    try:
+        with contextlib.closing(sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=10)) as con:
+            row = con.execute(
+                "SELECT project_id FROM projection_projects WHERE deleted_at IS NULL ORDER BY updated_at DESC LIMIT 1"
+            ).fetchone()
+            if row and row[0]:
+                return str(row[0])
+    except sqlite3.Error:
+        pass
+    return ""
+
+
+def _to_utc_ms_iso(ts_str: str, fallback_iso: str) -> str:
+    """Format any ISO timestamp as strict `YYYY-MM-DDTHH:MM:SS.mmmZ` required by T3 mobile/server."""
+    raw = (ts_str or "").strip()
+    if not raw:
+        return fallback_iso
+    try:
+        parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        else:
+            parsed = parsed.astimezone(dt.timezone.utc)
+        return parsed.strftime("%Y-%m-%dT%H:%M:%S.") + f"{parsed.microsecond // 1000:03d}Z"
+    except Exception:
+        return fallback_iso
+
+
+def _cjk_bigrams(text: str) -> str:
+    """Produce space-separated CJK bigrams matching T3 orchestration_v2_message_cjk_search."""
+    runs = re.findall(r"[\u4e00-\u9fff\u3400-\u4dbf]{2,}", text or "")
+    out: list[str] = []
+    for r in runs:
+        for i in range(len(r) - 1):
+            out.append(r[i:i + 2])
+    return " ".join(out)
+
+
+def _delete_t3_thread_rows(con: sqlite3.Connection, thread_id: str) -> None:
+    """Delete a single T3 thread and its child rows in trigger-safe order,
+    and append a `thread.deleted` tombstone event to `orchestration_events` so
+    connected T3 mobile/web clients drop the replaced thread from their local cache.
+    """
+    import uuid as _uuid
+
+    all_tables = {
+        r[0]: (r[1] or "")
+        for r in con.execute("SELECT name, sql FROM sqlite_master WHERE type='table'").fetchall()
+    }
+
+    # Capture existing thread payload before deleting so we can emit a schema-valid thread.deleted event
+    if "orchestration_events" in all_tables:
+        try:
+            now_dt = dt.datetime.now(dt.timezone.utc)
+            now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now_dt.microsecond // 1000:03d}Z"
+            payload: dict[str, object] | None = None
+            if "orchestration_v2_projection_threads" in all_tables:
+                prow = con.execute(
+                    "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?",
+                    (thread_id,),
+                ).fetchone()
+                if prow and prow[0]:
+                    parsed = json.loads(prow[0])
+                    if isinstance(parsed, dict):
+                        payload = parsed
+            ev_row = con.execute(
+                "SELECT MAX(stream_version), metadata_json, application_event_version FROM orchestration_events "
+                "WHERE aggregate_kind = 'thread' AND stream_id = ?",
+                (thread_id,),
+            ).fetchone()
+            if payload is not None:
+                sver = (int(ev_row[0]) + 1) if (ev_row and ev_row[0] is not None) else 1
+                meta_json = (ev_row[1] if (ev_row and ev_row[1]) else None) or json.dumps(
+                    {"providerInstanceId": payload.get("providerInstanceId") or "codex"},
+                    separators=(",", ":"),
+                )
+                aev = int(ev_row[2]) if (ev_row and ev_row[2] is not None) else 2
+                payload["title"] = "Deleted thread"
+                payload["updatedAt"] = now_iso
+                payload["deletedAt"] = now_iso
+                cmd_id = str(_uuid.uuid4())
+                cur = con.execute(
+                    "INSERT INTO orchestration_events ("
+                    "event_id, aggregate_kind, stream_id, stream_version, event_type, "
+                    "occurred_at, command_id, causation_event_id, correlation_id, "
+                    "actor_kind, payload_json, metadata_json, application_event_version"
+                    ") VALUES (?, 'thread', ?, ?, 'thread.deleted', ?, ?, NULL, ?, 'server', ?, ?, ?)",
+                    (
+                        f"event:{_uuid.uuid4()}",
+                        thread_id,
+                        sver,
+                        now_iso,
+                        cmd_id,
+                        cmd_id,
+                        json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                        meta_json,
+                        aev,
+                    ),
+                )
+                if "orchestration_v2_projection_metadata" in all_tables and cur.lastrowid:
+                    con.execute(
+                        "UPDATE orchestration_v2_projection_metadata "
+                        "SET last_sequence = MAX(last_sequence, ?), updated_at = ? "
+                        "WHERE projection_name = 'thread-projections'",
+                        (cur.lastrowid, now_iso),
+                    )
+        except Exception:
+            pass
+
+    thread_tables: list[str] = []
+    for tname, sql in all_tables.items():
+        if _is_fts_shadow_or_virtual(tname) or sql.upper().startswith("CREATE VIRTUAL TABLE"):
+            continue
+        if tname in ("orchestration_v2_projection_threads", "projection_threads"):
+            continue
+        cols = {r[1] for r in con.execute(f'PRAGMA table_info("{tname}")').fetchall()}
+        if "thread_id" in cols:
+            thread_tables.append(tname)
+
+    priority_first = (
+        "orchestration_v2_projection_turn_items",
+        "orchestration_v2_projection_messages",
+        "orchestration_v2_projection_runs",
+    )
+    priority_last = (
+        "orchestration_v2_projection_turn_item_counts",
+        "orchestration_v2_projection_thread_item_counts",
+        "orchestration_v2_projection_turn_item_ordinal_buckets",
+    )
+    ordered = (
+        [t for t in priority_first if t in thread_tables]
+        + [t for t in thread_tables if t not in priority_first and t not in priority_last]
+        + [t for t in priority_last if t in thread_tables]
+    )
+    for tname in ordered:
+        con.execute(f'DELETE FROM "{tname}" WHERE thread_id = ?', (thread_id,))
+    for parent_t in ("orchestration_v2_projection_threads", "projection_threads"):
+        if parent_t in all_tables:
+            con.execute(f'DELETE FROM "{parent_t}" WHERE thread_id = ?', (thread_id,))
+
+
+def _probe_t3_defaults(con: sqlite3.Connection) -> tuple[str, str, dict[str, object]]:
+    """Read default project_id, provider_instance_id, and modelSelection from existing T3 DB."""
+    project_id = ""
+    provider = "codex"
+    model_sel: dict[str, object] = {"instanceId": "codex", "model": "gpt-6.3-astra", "options": []}
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    if "projection_projects" in tables:
+        row = con.execute(
+            "SELECT project_id, default_model_selection_json FROM projection_projects "
+            "WHERE deleted_at IS NULL ORDER BY updated_at DESC LIMIT 1"
+        ).fetchone()
+        if row and row[0]:
+            project_id = str(row[0])
+            if isinstance(row[1], str) and row[1].strip():
+                try:
+                    ms = json.loads(row[1])
+                    if isinstance(ms, dict) and ms.get("model"):
+                        model_sel = ms
+                        provider = str(ms.get("instanceId") or provider)
+                except Exception:
+                    pass
+    if "orchestration_v2_projection_threads" in tables:
+        trow = con.execute(
+            "SELECT project_id, default_provider, payload_json FROM orchestration_v2_projection_threads "
+            "WHERE deleted_at IS NULL ORDER BY updated_at DESC LIMIT 1"
+        ).fetchone()
+        if trow:
+            if not project_id and trow[0]:
+                project_id = str(trow[0])
+            if trow[1]:
+                provider = str(trow[1])
+            if isinstance(trow[2], str) and trow[2].strip():
+                try:
+                    tp = json.loads(trow[2])
+                    if isinstance(tp, dict) and isinstance(tp.get("modelSelection"), dict):
+                        model_sel = tp["modelSelection"]
+                        provider = str(tp.get("providerInstanceId") or provider)
+                except Exception:
+                    pass
+    return project_id, provider, model_sel
+
+
+def import_sessions_to_t3_native(
+    source_agent: str,
+    session_ids: list[str],
+    agy_dir: Path | None = None,
+    t3_dir: Path | None = None,
+    oc_data_dir: Path | None = None,
+    mode: str = "compact",
+    auto_restart: bool = True,
+    sync_policy: str = "newer",
+    log: LogFn | None = None,
+) -> dict[str, object]:
+    """0-token native SQLite import into T3 Code `statev2.sqlite` (full history visible in T3 UI).
+
+    Safely stops running T3 service -> backs up DB -> writes thread/run/node/message/turn_item rows
+    (letting SQLite triggers maintain counts & FTS) -> restarts T3 service.
+    """
+    import uuid as _uuid
+
+    if not session_ids:
+        raise ValueError("请先选择至少 1 条会话。")
+    base_t3 = t3_dir or core.default_t3_dir()
+    db_path = base_t3 / core.T3_DB_REL
+    if not db_path.exists():
+        raise FileNotFoundError(f"未找到 T3 数据库：{db_path}")
+
+    all_meta = {
+        str(s["id"]): s
+        for s in list_agent_sessions(source_agent, agy_dir=agy_dir, t3_dir=base_t3, oc_data_dir=oc_data_dir)
+    }
+    existing_map = _index_existing_by_title(list_agent_sessions("t3", t3_dir=base_t3))
+
+    # Pre-extract turns and decide what actually needs writing BEFORE stopping T3
+    pending: list[tuple[str, str, list[dict[str, str]], str, str]] = []  # (sid, title, turns, updated_iso, old_tid)
+    skipped: list[str] = []
+    errors: list[str] = []
+    now_dt = dt.datetime.now(dt.timezone.utc)
+    now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now_dt.microsecond // 1000:03d}Z"
+
+    for sid in session_ids:
+        meta = all_meta.get(sid, {"id": sid, "title": sid[:8], "updated_at": ""})
+        title = str(meta.get("title") or sid[:8])
+        title_key = title.strip().lower()
+        turns = _extract_turns_for_agent(
+            source_agent, sid, mode, agy_dir=agy_dir, t3_dir=base_t3, oc_data_dir=oc_data_dir
+        )
+        if not turns:
+            errors.append(f"{title}: 未提取到有效对话内容")
+            continue
+        src_ep, src_iso_best = _resolve_actual_last_ep(turns, str(meta.get("updated_at") or ""))
+        upd_iso = src_iso_best.strip() or now_iso
+
+        old_entry = existing_map.get(title_key)
+        old_tid = ""
+        if old_entry is not None:
+            old_tid, old_ep = old_entry
+            if _decide_same_title_action(sync_policy, src_ep, old_ep) == "skip":
+                skipped.append(title)
+                if log:
+                    log(f"[T3 原生跳过] {title}（策略：{sync_policy}，T3 服务端已存在同名线程）")
+                continue
+        pending.append((sid, title, turns, upd_iso, old_tid))
+
+    if not pending:
+        return {
+            "imported": 0,
+            "replaced": 0,
+            "skipped": skipped,
+            "titles": [],
+            "errors": errors,
+            "directory": str(base_t3),
+            "mode": "native-sqlite",
+        }
+
+    running = core.is_t3_running()
+    was_running = bool(running)
+    if running:
+        if not auto_restart:
+            raise RuntimeError(f"检测到 T3 Code 正在运行（{', '.join(running)}），请先停止后再写入。")
+        core.stop_t3(log=log)
+
+    ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup_dir = core.BACKUP_ROOT / f"t3-import-{ts}"
+    core.backup_t3_state(base_t3, backup_dir)
+    if log:
+        log(f"[T3 原生导入] 已备份 statev2.sqlite 到 {backup_dir}")
+
+    core._checkpoint_and_clean_wal(db_path)
+    imported_titles: list[str] = []
+    imported_tids: list[str] = []
+    replaced_titles: list[str] = []
+
+    try:
+        with contextlib.closing(sqlite3.connect(db_path, timeout=30)) as con:
+            project_id, provider, model_sel = _probe_t3_defaults(con)
+            if not project_id:
+                raise RuntimeError("T3 数据库中未找到可用项目（projection_projects 为空）。")
+
+            t_cols = {r[1] for r in con.execute("PRAGMA table_info(orchestration_v2_projection_threads)").fetchall()}
+            r_cols = {r[1] for r in con.execute("PRAGMA table_info(orchestration_v2_projection_runs)").fetchall()}
+            n_cols = {r[1] for r in con.execute("PRAGMA table_info(orchestration_v2_projection_nodes)").fetchall()}
+            m_cols = {r[1] for r in con.execute("PRAGMA table_info(orchestration_v2_projection_messages)").fetchall()}
+            ti_cols = {r[1] for r in con.execute("PRAGMA table_info(orchestration_v2_projection_turn_items)").fetchall()}
+            pos_exists = bool(
+                con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='orchestration_v2_turn_item_positions'"
+                ).fetchone()
+            )
+
+            def _insert_dict(table: str, cols_avail: set[str], values: dict[str, object]) -> None:
+                filtered = {k: v for k, v in values.items() if k in cols_avail}
+                ks = ", ".join(f'"{k}"' for k in filtered)
+                ph = ", ".join("?" for _ in filtered)
+                con.execute(f'INSERT INTO "{table}" ({ks}) VALUES ({ph})', list(filtered.values()))
+
+            for _sid, title, turns, upd_iso, old_tid in pending:
+                if old_tid:
+                    _delete_t3_thread_rows(con, old_tid)
+
+                new_tid = str(_uuid.uuid4())
+                upd_iso = _to_utc_ms_iso(upd_iso, now_iso)
+                first_ts = _to_utc_ms_iso(str(turns[0].get("created_at") or ""), upd_iso)
+                last_ts = _to_utc_ms_iso(str(turns[-1].get("created_at") or ""), upd_iso)
+                thread_payload = {
+                    "createdBy": "user",
+                    "creationSource": "server",
+                    "id": new_tid,
+                    "projectId": project_id,
+                    "title": title,
+                    "providerInstanceId": provider,
+                    "modelSelection": model_sel,
+                    "runtimeMode": "full-access",
+                    "interactionMode": "default",
+                    "branch": None,
+                    "worktreePath": None,
+                    "pullRequests": [],
+                    "activeProviderThreadId": None,
+                    "lineage": {"parentThreadId": None, "relationshipToParent": None, "rootThreadId": new_tid},
+                    "forkedFrom": None,
+                    "createdAt": first_ts,
+                    "updatedAt": last_ts,
+                    "archivedAt": None,
+                    "settledOverride": "active",
+                    "settledAt": None,
+                    "unsettledAt": now_iso,
+                    "snoozedUntil": None,
+                    "snoozedAt": None,
+                    "lastVisitedAt": last_ts,
+                    "titleRegeneration": None,
+                    "titleRenamed": True,
+                    "deletedAt": None,
+                }
+                _insert_dict(
+                    "orchestration_v2_projection_threads",
+                    t_cols,
+                    {
+                        "thread_id": new_tid,
+                        "project_id": project_id,
+                        "title": title,
+                        "default_provider": provider,
+                        "runtime_mode": "full-access",
+                        "interaction_mode": "default",
+                        "active_provider_thread_id": None,
+                        "created_at": first_ts,
+                        "updated_at": last_ts,
+                        "archived_at": None,
+                        "deleted_at": None,
+                        "payload_json": json.dumps(thread_payload, ensure_ascii=False),
+                        "provider_instance_id": provider,
+                        "fork_run_ids_json": None,
+                    },
+                )
+
+                # Group turns into runs (each user message starts a new run)
+                run_groups: list[list[dict[str, str]]] = []
+                for t in turns:
+                    role = "user" if str(t.get("role") or "").lower() in ("user", "human") else "assistant"
+                    item = {"role": role, "text": str(t.get("text") or ""), "created_at": _to_utc_ms_iso(str(t.get("created_at") or ""), last_ts)}
+                    if not run_groups or role == "user":
+                        run_groups.append([item])
+                    else:
+                        run_groups[-1].append(item)
+
+                for r_idx, group in enumerate(run_groups, start=1):
+                    run_id = f"run:thread:{new_tid}:ordinal:{r_idx}"
+                    root_node_id = f"node:run:{_uuid.uuid4().hex[:20]}"
+                    r_start = group[0]["created_at"] or first_ts
+                    r_end = group[-1]["created_at"] or last_ts
+                    first_user_msg_id = str(_uuid.uuid4())
+
+                    run_payload = {
+                        "id": run_id,
+                        "threadId": new_tid,
+                        "ordinal": r_idx,
+                        "providerInstanceId": provider,
+                        "modelSelection": model_sel,
+                        "providerThreadId": None,
+                        "userMessageId": first_user_msg_id,
+                        "rootNodeId": root_node_id,
+                        "activeAttemptId": None,
+                        "status": "completed",
+                        "queuePosition": None,
+                        "requestedAt": r_start,
+                        "startedAt": r_start,
+                        "completedAt": r_end,
+                        "checkpointId": None,
+                        "contextHandoffId": None,
+                    }
+                    _insert_dict(
+                        "orchestration_v2_projection_runs",
+                        r_cols,
+                        {
+                            "run_id": run_id,
+                            "thread_id": new_tid,
+                            "ordinal": r_idx,
+                            "provider": provider,
+                            "provider_thread_id": None,
+                            "status": "completed",
+                            "requested_at": r_start,
+                            "completed_at": r_end,
+                            "payload_json": json.dumps(run_payload, ensure_ascii=False),
+                            "provider_instance_id": provider,
+                            "model_anchor": 1,
+                        },
+                    )
+
+                    node_payload = {
+                        "id": root_node_id,
+                        "threadId": new_tid,
+                        "runId": run_id,
+                        "parentNodeId": None,
+                        "rootNodeId": root_node_id,
+                        "kind": "root_turn",
+                        "status": "completed",
+                        "countsForRun": True,
+                        "providerThreadId": None,
+                        "providerTurnId": None,
+                        "nativeItemRef": None,
+                        "runtimeRequestId": None,
+                        "checkpointScopeId": None,
+                        "startedAt": r_start,
+                        "completedAt": r_end,
+                    }
+                    _insert_dict(
+                        "orchestration_v2_projection_nodes",
+                        n_cols,
+                        {
+                            "node_id": root_node_id,
+                            "thread_id": new_tid,
+                            "run_id": run_id,
+                            "parent_node_id": None,
+                            "root_node_id": root_node_id,
+                            "kind": "root_turn",
+                            "status": "completed",
+                            "provider_thread_id": None,
+                            "provider_turn_id": None,
+                            "runtime_request_id": None,
+                            "checkpoint_scope_id": None,
+                            "started_at": r_start,
+                            "completed_at": r_end,
+                            "payload_json": json.dumps(node_payload, ensure_ascii=False),
+                        },
+                    )
+
+                    for m_idx, msg in enumerate(group, start=1):
+                        m_role = msg["role"]
+                        m_text = msg["text"]
+                        m_ts = msg["created_at"] or r_start
+                        msg_id = first_user_msg_id if (m_idx == 1 and m_role == "user") else str(_uuid.uuid4())
+                        m_node_id = root_node_id if m_role == "user" else f"node:msg:{msg_id}"
+                        if m_role == "assistant":
+                            an_payload = {
+                                "id": m_node_id,
+                                "threadId": new_tid,
+                                "runId": run_id,
+                                "parentNodeId": root_node_id,
+                                "rootNodeId": root_node_id,
+                                "kind": "assistant_message",
+                                "status": "completed",
+                                "countsForRun": False,
+                                "providerThreadId": None,
+                                "providerTurnId": None,
+                                "nativeItemRef": None,
+                                "runtimeRequestId": None,
+                                "checkpointScopeId": None,
+                                "startedAt": m_ts,
+                                "completedAt": m_ts,
+                            }
+                            _insert_dict(
+                                "orchestration_v2_projection_nodes",
+                                n_cols,
+                                {
+                                    "node_id": m_node_id,
+                                    "thread_id": new_tid,
+                                    "run_id": run_id,
+                                    "parent_node_id": root_node_id,
+                                    "root_node_id": root_node_id,
+                                    "kind": "assistant_message",
+                                    "status": "completed",
+                                    "started_at": m_ts,
+                                    "completed_at": m_ts,
+                                    "payload_json": json.dumps(an_payload, ensure_ascii=False),
+                                },
+                            )
+
+                        msg_payload = {
+                            "createdBy": "user" if m_role == "user" else "agent",
+                            "creationSource": "server",
+                            "id": msg_id,
+                            "threadId": new_tid,
+                            "runId": run_id,
+                            "nodeId": m_node_id,
+                            "role": m_role,
+                            "text": m_text,
+                            "attachments": [],
+                            "streaming": False,
+                            "createdAt": m_ts,
+                            "updatedAt": m_ts,
+                        }
+                        _insert_dict(
+                            "orchestration_v2_projection_messages",
+                            m_cols,
+                            {
+                                "message_id": msg_id,
+                                "thread_id": new_tid,
+                                "run_id": run_id,
+                                "node_id": m_node_id,
+                                "role": m_role,
+                                "streaming": 0,
+                                "created_at": m_ts,
+                                "updated_at": m_ts,
+                                "payload_json": json.dumps(msg_payload, ensure_ascii=False),
+                                "search_text": m_text,
+                                "cjk_bigrams": _cjk_bigrams(m_text),
+                            },
+                        )
+
+                        ordinal = r_idx * 1_000_000 + m_idx
+                        ti_id = f"turn-item:message:{msg_id}"
+                        ti_type = "user_message" if m_role == "user" else "assistant_message"
+                        ti_payload: dict[str, object] = {
+                            "id": ti_id,
+                            "threadId": new_tid,
+                            "runId": run_id,
+                            "nodeId": m_node_id,
+                            "providerThreadId": None,
+                            "providerTurnId": None,
+                            "nativeItemRef": None,
+                            "parentItemId": None,
+                            "ordinal": ordinal,
+                            "status": "completed",
+                            "title": None,
+                            "startedAt": m_ts,
+                            "completedAt": m_ts,
+                            "updatedAt": m_ts,
+                            "type": ti_type,
+                            "messageId": msg_id,
+                            "text": m_text,
+                        }
+                        if m_role == "user":
+                            ti_payload.update({"createdBy": "user", "creationSource": "server", "inputIntent": "turn_start", "attachments": []})
+                        else:
+                            ti_payload["streaming"] = False
+
+                        _insert_dict(
+                            "orchestration_v2_projection_turn_items",
+                            ti_cols,
+                            {
+                                "turn_item_id": ti_id,
+                                "thread_id": new_tid,
+                                "run_id": run_id,
+                                "node_id": m_node_id,
+                                "provider_thread_id": None,
+                                "provider_turn_id": None,
+                                "parent_item_id": None,
+                                "ordinal": ordinal,
+                                "type": ti_type,
+                                "status": "completed",
+                                "updated_at": m_ts,
+                                "payload_json": json.dumps(ti_payload, ensure_ascii=False),
+                                "inline_work_output": 0,
+                            },
+                        )
+                        if pos_exists:
+                            con.execute(
+                                "INSERT OR REPLACE INTO orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal) "
+                                "VALUES (?, ?, ?)",
+                                (new_tid, ti_id, ordinal),
+                            )
+
+                imported_titles.append(title)
+                imported_tids.append(new_tid)
+                if old_tid:
+                    replaced_titles.append(title)
+                if log:
+                    act = "覆盖更新" if old_tid else "写入"
+                    log(f"[T3 原生 0-token {act}] 成功：{title}（{len(turns)} 条消息）")
+
+            con.commit()
+    finally:
+        core._checkpoint_and_clean_wal(db_path)
+        if auto_restart and was_running:
+            try:
+                core.start_t3(log=log)
+                # Trigger T3 Connect / mobile broadcast for newly inserted threads (0-token)
+                t3_bin = _find_t3_bin()
+                if t3_bin and imported_tids:
+                    import time
+                    time.sleep(1.5)
+                    for ntid in imported_tids:
+                        try:
+                            subprocess.run(
+                                [t3_bin, "thread", "unsettle", "--base-dir", str(base_t3), ntid],
+                                capture_output=True, text=True, timeout=10,
+                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                            )
+                        except Exception:
+                            pass
+            except Exception as exc:
+                if log:
+                    log(f"[警告] T3 写入完成，但自动重启服务失败：{exc}")
+
+    return {
+        "imported": len(imported_titles),
+        "replaced": len(replaced_titles),
+        "skipped": skipped,
+        "titles": imported_titles,
+        "errors": errors,
+        "directory": str(base_t3),
+        "mode": "native-sqlite",
+    }
+
+
+def _agy_ls_call(addr: str, csrf: str, method: str, payload: dict[str, object], timeout: float = 15.0) -> dict[str, object]:
+    """Call Antigravity's official local Connect HTTP+JSON ConversationService."""
+    import urllib.request
+
+    url = f"http://{addr}/product.v1.ConversationService/{method}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": csrf,
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        return json.loads(raw) if raw.strip() else {}
+
+
+def _discover_agy_ls(agy_dir: Path) -> tuple[str, str] | None:
+    """Discover a live Antigravity Language Server (addr, csrf_token) for `agy_dir`
+    (falling back to other detected Antigravity dirs if `agy_dir` has no running daemon).
+    """
+    candidates: list[tuple[str, str]] = []
+    search_dirs: list[Path] = [agy_dir]
+    try:
+        for d in core.detect_antigravity_dirs():
+            if d not in search_dirs:
+                search_dirs.append(d)
+    except Exception:
+        pass
+
+    seen_addrs: set[str] = set()
+    for sdir in search_dirs:
+        daemon_dir = sdir / "daemon"
+        if not daemon_dir.is_dir():
+            continue
+        for fp in sorted(daemon_dir.glob("hub_*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+            try:
+                data = json.loads(fp.read_text(encoding="utf-8"))
+                port = int(data.get("httpPort") or 0)
+                csrf = str(data.get("csrfToken") or "").strip()
+                pid = int(data.get("pid") or 0)
+                if port <= 0 or not csrf:
+                    continue
+                if os.name != "nt" and pid > 0:
+                    try:
+                        os.kill(pid, 0)
+                    except OSError:
+                        continue
+                addr = f"127.0.0.1:{port}"
+                if addr not in seen_addrs:
+                    seen_addrs.add(addr)
+                    candidates.append((addr, csrf))
+            except Exception:
+                continue
+
+    env_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    env_csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    if env_addr and env_csrf and env_addr not in seen_addrs:
+        candidates.append((env_addr, env_csrf))
+
+    for addr, csrf in candidates:
+        try:
+            _agy_ls_call(addr, csrf, "ListConversations", {"pageSize": 1}, timeout=2.5)
+            return addr, csrf
+        except Exception:
+            continue
+    return None
+
+
+def import_sessions_to_agy_cli(
+    source_agent: str,
+    session_ids: list[str],
+    agy_dir: Path | None = None,
+    t3_dir: Path | None = None,
+    oc_data_dir: Path | None = None,
+    mode: str = "compact",
+    sync_policy: str = "newer",
+    log: LogFn | None = None,
+) -> dict[str, object]:
+    """Import sessions into Antigravity via official ConversationService API (when App is running)
+    or fallback to official `agy --print-timeout 60s -p <prompt>` CLI pointing to lean handoff files.
+    """
+    if not session_ids:
+        raise ValueError("请先选择至少 1 条会话。")
+
+    base_agy = agy_dir or core.default_antigravity_dir()
+    ls_info = _discover_agy_ls(base_agy)
+    agy_bin = "" if ls_info else _find_agy_bin()
+    if not ls_info and not agy_bin:
+        raise RuntimeError(
+            "未检测到运行中的 Antigravity App 服务，且未在本机找到 `agy` CLI 命令，无法写入 Antigravity。"
+        )
+
+    all_meta = {
+        str(s["id"]): s
+        for s in list_agent_sessions(source_agent, agy_dir=base_agy, t3_dir=t3_dir, oc_data_dir=oc_data_dir)
+    }
+    existing_map = _index_existing_by_title(list_agent_sessions("agy", agy_dir=base_agy))
+    if ls_info is not None:
+        try:
+            live_resp = _agy_ls_call(ls_info[0], ls_info[1], "ListConversations", {"pageSize": 100, "includeArchived": False}, timeout=5.0)
+            for conv in live_resp.get("conversations") or []:
+                cid = str(conv.get("id") or "")
+                ann = conv.get("annotations") or {}
+                st = conv.get("state") or {}
+                t_live = str(ann.get("title") or st.get("summary") or "").strip().lower()
+                if not cid or not t_live:
+                    continue
+                ep_live = _parse_ts_epoch(str(st.get("updateTime") or ""))
+                prev = existing_map.get(t_live)
+                if prev is None or ep_live > prev[1]:
+                    existing_map[t_live] = (cid, ep_live)
+        except Exception:
+            pass
+    out_dir = HANDOFF_DIR / "for-agy"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    imported: list[str] = []
+    replaced: list[str] = []
+    skipped: list[str] = []
+    errors: list[str] = []
+    cur_conv_id = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+
+    for sid in session_ids:
+        meta = all_meta.get(sid, {"id": sid, "title": sid[:8], "updated_at": ""})
+        title = str(meta.get("title") or sid[:8])
+        title_key = title.strip().lower()
+        turns = _extract_turns_for_agent(
+            source_agent, sid, mode, agy_dir=base_agy, t3_dir=t3_dir, oc_data_dir=oc_data_dir
+        )
+        if not turns:
+            errors.append(f"{title}: 未提取到有效对话内容")
+            continue
+
+        src_ep, _src_iso_best = _resolve_actual_last_ep(turns, str(meta.get("updated_at") or ""))
+
+        old_entry = existing_map.get(title_key)
+        old_cid = ""
+        if old_entry is not None:
+            old_cid, old_ep = old_entry
+            if _decide_same_title_action(sync_policy, src_ep, old_ep) == "skip":
+                skipped.append(title)
+                if log:
+                    log(f"[AGY 跳过] {title}（策略：{sync_policy}，Antigravity 已存在同名会话）")
+                continue
+
+        exp = export_sessions_handoff(
+            source_agent,
+            [sid],
+            agy_dir=base_agy,
+            t3_dir=t3_dir,
+            oc_data_dir=oc_data_dir,
+            mode=mode,
+            fmt="md",
+            out_dir=out_dir,
+            log=None,
+        )
+        handoff_file = exp["files"][0]
+        prompt = (
+            f"会话标题：{title}。来源 {source_agent} 的历史上下文（共 {len(turns)} 轮）已保存至 {handoff_file}。"
+            f"不要读取文件，请直接回复 OK。"
+        )
+
+        if ls_info is not None:
+            addr, csrf = ls_info
+            try:
+                _agy_ls_call(
+                    addr,
+                    csrf,
+                    "CreateConversation",
+                    {
+                        "title": title,
+                        "model": "flash_lite",
+                        "prompt": [{"text": prompt}],
+                    },
+                    timeout=20.0,
+                )
+                if old_cid and old_cid != cur_conv_id:
+                    try:
+                        _agy_ls_call(addr, csrf, "DeleteConversation", {"conversationId": old_cid}, timeout=10.0)
+                    except Exception:
+                        pass
+                imported.append(title)
+                if old_cid:
+                    replaced.append(title)
+                if log:
+                    act = "覆盖更新" if old_cid else "新建会话"
+                    log(f"[AGY App 官方接口{act}] 成功：{title} -> {handoff_file}")
+            except Exception as exc:
+                err = str(exc)[:200]
+                errors.append(f"{title}: {err}")
+                if log:
+                    log(f"[AGY App 接口写入失败] {title}: {err}")
+            continue
+
+        # Fallback: official `agy` CLI (`--print-timeout` MUST precede `-p <prompt>`;
+        # omit `--model` because `agy` CLI does not accept `flash_lite` tier alias)
+        cmd = [agy_bin, "--print-timeout", "60s"]
+        if old_cid:
+            cmd.extend(["-r", old_cid])
+        cmd.extend(["-p", prompt])
+        env = os.environ.copy()
+        env["JETSKI_APP_DATA_DIR"] = base_agy.name
+
+        res = subprocess.run(
+            cmd,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=75,
+            env=env,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        if res.returncode == 0:
+            imported.append(title)
+            if old_cid:
+                replaced.append(title)
+            if log:
+                act = "更新已有会话" if old_cid else "新建会话"
+                log(f"[AGY CLI {act}] 成功：{title} -> {handoff_file}")
+        else:
+            err = (res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}")[:200]
+            errors.append(f"{title}: {err}")
+            if log:
+                log(f"[AGY CLI 同步失败] {title}: {err}")
+
+    return {
+        "imported": len(imported),
+        "replaced": len(replaced),
+        "skipped": skipped,
+        "titles": imported,
+        "errors": errors,
+        "directory": str(base_agy),
+        "mode": "native-ls-api" if ls_info is not None else "native-cli",
+    }
+
+
+def import_sessions_to_target(
+    source_agent: str,
+    target_agent: str,
+    session_ids: list[str],
+    agy_dir: Path | None = None,
+    t3_dir: Path | None = None,
+    oc_data_dir: Path | None = None,
+    mode: str = "compact",
+    directory: str = "",
+    home: Path | None = None,
+    sync_policy: str = "newer",
+    log: LogFn | None = None,
+) -> dict[str, object]:
+    """Import selected sessions into the chosen target agent using its safest native format.
+
+    - opencode: native `opencode session import` CLI
+    - t3:       native 0-token SQLite write into `statev2.sqlite`
+    - agy:      native `agy -p` CLI pointing to lean handoff file
+    - claude:   native `~/.claude/projects/<slug>/<uuid>.jsonl`
+    - codex:    native `~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<uuid>.jsonl`
+    - deepseek: structured JSON session under `~/.deepseek/sessions/`
+
+    sync_policy: 'newer' (default, replace only when source is newer),
+                 'overwrite' (force replace same-title sessions),
+                 'skip' (only add missing titles).
+    """
+    import uuid as _uuid
+
+    if not session_ids:
+        raise ValueError("请先选择至少 1 条会话。")
+
+    if target_agent == "opencode":
+        res = import_sessions_to_opencode(
+            source_agent,
+            session_ids,
+            agy_dir=agy_dir,
+            t3_dir=t3_dir,
+            oc_data_dir=oc_data_dir,
+            mode=mode,
+            directory=directory,
+            sync_policy=sync_policy,
+            log=log,
+        )
+        res["mode"] = "native-cli"
+        return res
+
+    if target_agent == "t3":
+        return import_sessions_to_t3_native(
+            source_agent,
+            session_ids,
+            agy_dir=agy_dir,
+            t3_dir=t3_dir,
+            oc_data_dir=oc_data_dir,
+            mode=mode,
+            sync_policy=sync_policy,
+            log=log,
+        )
+
+    if target_agent == "agy":
+        return import_sessions_to_agy_cli(
+            source_agent,
+            session_ids,
+            agy_dir=agy_dir,
+            t3_dir=t3_dir,
+            oc_data_dir=oc_data_dir,
+            mode=mode,
+            sync_policy=sync_policy,
+            log=log,
+        )
+
+    h = home or Path.home()
+    target_dir = directory.strip() or str(h)
+    all_meta = {
+        str(s["id"]): s
+        for s in list_agent_sessions(source_agent, agy_dir=agy_dir, t3_dir=t3_dir, oc_data_dir=oc_data_dir, home=h)
+    }
+    if target_agent == "claude":
+        existing_map = _index_existing_by_title(_list_claude_sessions(home=h))
+    elif target_agent == "codex":
+        existing_map = _index_existing_by_title(_list_codex_sessions(home=h))
+    elif target_agent == "deepseek":
+        existing_map = _index_existing_by_title(_list_deepseek_sessions(home=h))
+    else:
+        existing_map = {}
+
+    now = dt.datetime.now(dt.timezone.utc)
+    written: list[str] = []
+    replaced = 0
+    skipped: list[str] = []
+    errors: list[str] = []
+
+    for sid in session_ids:
+        meta = all_meta.get(sid, {"id": sid, "title": sid[:8], "updated_at": ""})
+        title = str(meta.get("title") or sid[:8])
+        title_key = title.strip().lower()
+        turns = _extract_turns_for_agent(
+            source_agent, sid, mode, agy_dir=agy_dir, t3_dir=t3_dir, oc_data_dir=oc_data_dir
+        )
+        if not turns:
+            errors.append(f"{title}: 未提取到有效对话内容")
+            continue
+
+        src_ep, src_iso_best = _resolve_actual_last_ep(turns, str(meta.get("updated_at") or ""))
+
+        old_entry = existing_map.get(title_key)
+        old_path_to_remove: Path | None = None
+        if old_entry is not None:
+            old_path_str, old_ep = old_entry
+            if _decide_same_title_action(sync_policy, src_ep, old_ep) == "skip":
+                skipped.append(title)
+                if log:
+                    log(f"[{target_agent} 跳过] {title}（策略：{sync_policy}，目标已存在同名会话）")
+                continue
+            old_path_to_remove = Path(old_path_str)
+
+        src_dt = dt.datetime.fromtimestamp(src_ep, tz=dt.timezone.utc) if src_ep > 0 else now
+        src_iso = _to_utc_ms_iso(src_iso_best, src_dt.strftime("%Y-%m-%dT%H:%M:%S.000Z"))
+        new_id = str(_uuid.uuid4())
+        out_path: Path | None = None
+
+        if target_agent == "claude":
+            slug = re.sub(r"[^A-Za-z0-9._-]+", "-", target_dir).strip("-") or "default"
+            dest_root = h / ".claude" / "projects" / slug
+            dest_root.mkdir(parents=True, exist_ok=True)
+            out_path = dest_root / f"{new_id}.jsonl"
+            lines = [json.dumps({"type": "summary", "summary": title}, ensure_ascii=False)]
+            parent_uuid: str | None = None
+            for t in turns:
+                row_uuid = str(_uuid.uuid4())
+                role = "user" if str(t["role"]).lower() in ("user", "human") else "assistant"
+                content = t["text"] if role == "user" else [{"type": "text", "text": t["text"]}]
+                rec = {
+                    "type": role,
+                    "uuid": row_uuid,
+                    "parentUuid": parent_uuid,
+                    "sessionId": new_id,
+                    "cwd": target_dir,
+                    "timestamp": _to_utc_ms_iso(str(t.get("created_at") or ""), src_iso),
+                    "message": {"role": role, "content": content},
+                }
+                lines.append(json.dumps(rec, ensure_ascii=False))
+                parent_uuid = row_uuid
+            out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            if log:
+                log(f"[Claude 导入] 已写入 {out_path.name}（标题：{title}，{len(turns)} 条）")
+
+        elif target_agent == "codex":
+            dest_root = h / ".codex" / "sessions" / src_dt.strftime("%Y") / src_dt.strftime("%m") / src_dt.strftime("%d")
+            dest_root.mkdir(parents=True, exist_ok=True)
+            out_path = dest_root / f"rollout-{src_dt.strftime('%Y-%m-%dT%H-%M-%S')}-{new_id}.jsonl"
+            lines = [
+                json.dumps(
+                    {
+                        "type": "session_meta",
+                        "timestamp": src_iso,
+                        "payload": {"id": new_id, "cwd": target_dir, "title": title, "origin": f"ai-sync:{source_agent}"},
+                    },
+                    ensure_ascii=False,
+                )
+            ]
+            for t in turns:
+                role = "user" if str(t["role"]).lower() in ("user", "human") else "assistant"
+                ctype = "input_text" if role == "user" else "output_text"
+                lines.append(
+                    json.dumps(
+                        {
+                            "type": "response_item",
+                            "timestamp": _to_utc_ms_iso(str(t.get("created_at") or ""), src_iso),
+                            "payload": {"role": role, "content": [{"type": ctype, "text": t["text"]}]},
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            if log:
+                log(f"[Codex 导入] 已写入 {out_path.name}（标题：{title}，{len(turns)} 条）")
+
+        elif target_agent == "deepseek":
+            dest_root = h / ".deepseek" / "sessions"
+            dest_root.mkdir(parents=True, exist_ok=True)
+            out_path = dest_root / f"{_safe_slug(title)}-{new_id[:8]}.json"
+            payload = {
+                "id": new_id,
+                "title": title,
+                "source_agent": source_agent,
+                "directory": target_dir,
+                "updated_at": src_iso,
+                "messages": [
+                    {
+                        "role": "user" if str(t["role"]).lower() in ("user", "human") else "assistant",
+                        "content": t["text"],
+                        "timestamp": _to_utc_ms_iso(str(t.get("created_at") or ""), src_iso),
+                    }
+                    for t in turns
+                ],
+            }
+            out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            if log:
+                log(f"[DeepSeek 导入] 已写入 {out_path.name}（标题：{title}，{len(turns)} 条）")
+        else:
+            raise ValueError(f"不支持的目标 Agent：{target_agent}")
+
+        if out_path is not None:
+            if src_ep > 0:
+                try:
+                    os.utime(out_path, (src_ep, src_ep))
+                except OSError:
+                    pass
+            written.append(str(out_path))
+            # Delete older duplicate ONLY after the new file is safely written
+            if old_path_to_remove is not None and old_path_to_remove != out_path:
+                try:
+                    old_path_to_remove.unlink(missing_ok=True)
+                    replaced += 1
+                except OSError:
+                    pass
+
+    return {
+        "imported": len(written),
+        "replaced": replaced,
+        "skipped": skipped,
+        "files": written,
+        "errors": errors,
+        "directory": str(Path(written[0]).parent) if written else target_dir,
+        "mode": "native-file",
+    }
+
+
+def aggregate_and_sync_all_agents(
+    agy_dir: Path | None = None,
+    t3_dir: Path | None = None,
+    oc_data_dir: Path | None = None,
+    sources: list[str] | None = None,
+    targets: list[str] | None = None,
+    mode: str = "compact",
+    oc_directory: str = "",
+    home: Path | None = None,
+    sync_policy: str = "newer",
+    log: LogFn | None = None,
+) -> dict[str, object]:
+    """Aggregate sessions from selected source agents, keep newest per title, and sync to selected targets."""
+    all_sources = tuple(sources) if sources is not None else ("agy", "opencode", "t3", "claude", "codex", "deepseek")
+    target_list = targets if targets is not None else ["opencode", "claude", "codex", "deepseek", "agy", "t3"]
+
+    collected: list[dict[str, object]] = []
+    for ag in all_sources:
+        if ag == "agy":
+            rows = list_agent_sessions(ag, agy_dir=agy_dir, t3_dir=t3_dir, oc_data_dir=oc_data_dir)
+        elif ag == "t3":
+            rows = list_agent_sessions(ag, agy_dir=agy_dir, t3_dir=t3_dir, oc_data_dir=oc_data_dir)
+        elif ag == "opencode":
+            rows = list_agent_sessions(ag, agy_dir=agy_dir, t3_dir=t3_dir, oc_data_dir=oc_data_dir)
+        elif ag == "claude":
+            rows = _list_claude_sessions(home=home)
+        elif ag == "codex":
+            rows = _list_codex_sessions(home=home)
+        else:
+            rows = _list_deepseek_sessions(home=home)
+        for r in rows:
+            r["_epoch"] = _parse_ts_epoch(str(r.get("updated_at") or ""))
+            collected.append(r)
+
+    winners: dict[str, dict[str, object]] = {}
+    dup_resolved = 0
+    for r in collected:
+        key = str(r.get("title") or "").strip().lower()
+        if not key:
+            continue
+        prev = winners.get(key)
+        if prev is None:
+            winners[key] = r
+        else:
+            dup_resolved += 1
+            if float(r["_epoch"]) > float(prev["_epoch"]):
+                winners[key] = r
+
+    if log:
+        log(f"[全端汇总] 共扫描 {len(collected)} 条会话 → 去重后 {len(winners)} 个唯一标题（合并冲突 {dup_resolved} 组，保留最新）")
+
+    per_target: dict[str, dict[str, object]] = {}
+    for tgt in target_list:
+        by_src: dict[str, list[str]] = {}
+        for w in winners.values():
+            if w["agent"] == tgt:
+                continue
+            by_src.setdefault(str(w["agent"]), []).append(str(w["id"]))
+        t_imp = 0
+        t_rep = 0
+        t_skip = 0
+        t_err = 0
+        for src_ag, ids in by_src.items():
+            try:
+                res = import_sessions_to_target(
+                    src_ag,
+                    tgt,
+                    ids,
+                    agy_dir=agy_dir,
+                    t3_dir=t3_dir,
+                    oc_data_dir=oc_data_dir,
+                    mode=mode,
+                    directory=oc_directory,
+                    home=home,
+                    sync_policy=sync_policy,
+                    log=log,
+                )
+                t_imp += int(res.get("imported") or 0)
+                t_rep += int(res.get("replaced") or 0)
+                t_skip += len(res.get("skipped") or [])
+                t_err += len(res.get("errors") or [])
+            except Exception as exc:
+                t_err += 1
+                if log:
+                    log(f"[全端汇总警告] {src_ag} → {tgt} 失败：{exc}")
+        per_target[tgt] = {"imported": t_imp, "replaced": t_rep, "skipped": t_skip, "errors": t_err}
+        if log:
+            tag = "原生0-token" if tgt in ("opencode", "t3", "claude", "codex", "deepseek") else "官方接口/CLI"
+            log(f"[全端汇总 → {tgt} ({tag})] 写入 {t_imp} / 覆盖 {t_rep} / 跳过 {t_skip} / 异常 {t_err}")
+
+    return {
+        "total_scanned": len(collected),
+        "unique_titles": len(winners),
+        "dup_resolved": dup_resolved,
+        "per_target": per_target,
     }

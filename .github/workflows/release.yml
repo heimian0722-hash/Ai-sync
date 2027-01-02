@@ -115,12 +115,22 @@ jobs:
             - **Linux (x86_64, Debian/Ubuntu)**：`AiSync-linux-x86_64.deb`（执行 `sudo apt install ./AiSync-linux-x86_64.deb`，安装后可通过桌面图标或 `ai-sync` 启动）
             - **Linux (ARM64 / aarch64, Debian/Ubuntu)**：`AiSync-linux-arm64.deb`（执行 `sudo apt install ./AiSync-linux-arm64.deb`，安装后可通过桌面图标或 `ai-sync` 启动）
 
-            ### 本版本更新日志（v1.0.7）
-            - **全新双主框架界面**：拆分为 **`跨机同步`** 与 **`内部微同步`** 两大顶层标签页（底部 `运行日志` 共用）
-            - **Skill 全 Agent 同步**：支持 `~/.agents/skills`、`Antigravity`、`Claude`、`Codex / T3`、`OpenCode`、`DeepSeek` 6 处目录一键软链/Junction 或覆盖复制（先自动备份），并支持 **只读差异预览**
-            - **全 Agent 残留清理**：补齐 **T3 Code**（按触发器安全顺序清理已删线程/项目 + FTS 重建 + VACUUM）、**OpenCode**（孤儿消息/分片/blob/日志）、以及 **Claude / Codex / DeepSeek**（空会话与日志，自动识别 CLI + 桌面多目录）
-            - **会话跨 Agent 导出与原生导入**：支持 `agy` / `t3` / `opencode` / `claude` / `codex` / `deepseek` 按标题搜索、单条/多选/全部导出精简或完整交接包（`Markdown` / `JSON`），并支持 **一键原生导入到 OpenCode**（`opencode session import`，完整保留原会话标题与项目目录）
-            - **跨平台修复**：Antigravity `transcript.jsonl` 准确区分 `USER_EXPLICIT`/`PLANNER_RESPONSE` 过滤系统噪声（导出体积直降约 2/3）；保留 `Windows` / `macOS (arm64 + Intel x86_64 14+)` / `Linux (x86_64 + arm64)` 全平台构建
+            ### 本版本更新日志（v1.0.8）
+            #### 新功能
+            - **界面与命名优化**：顶层双框架调整为 **`跨机同步`** 与 **`本机同步`**，二级标签更名为 **`会话跨Agent同步`**，新增三种同步策略单选：**`去重同步（同名留最新）`**、**`覆盖同步（强制覆盖同名）`**、**`仅补缺（跳过已有同名）`**
+            - **全 6 端自由互导 & 全端汇总同步**：支持 `Antigravity` / `T3 Code` / `OpenCode` / `Claude` / `Codex` / `DeepSeek` 任意来源与目标互导；「汇总全端并同步」改为**来源 + 目标双栏勾选**，按各端最优方式写入：
+              - **T3 Code**：原生 0-token 直写 `~/.t3/userdata/statev2.sqlite`（自动停服备份→写入→重启，并通过 `t3 thread unsettle` 推送到手机/桌面端；覆盖旧线程时自动补发 `thread.deleted` 事件消除幽灵缓存）
+              - **OpenCode**：原生 0-token `opencode session import`（完整补齐 v2 Schema 字段，导入后自动还原原始创建/最后消息时间戳，且先导入成功再删除旧重复项）
+              - **Antigravity**：优先直连运行中的 Antigravity App 官方 `ConversationService/CreateConversation` 本地接口（精准保留原标题、直入侧边栏、自动合并实时列表去重），未运行时自动回退到修复参数顺序后的 `agy` CLI
+              - **Claude / Codex / DeepSeek**：原生 0-token JSONL/JSON 写入，保留原始 `mtime` 与归档日期目录，采用先写后删防丢失
+            - **运行中自动停服重拉 & 在线清理**：`T3 Code`、`OpenCode`、`Antigravity` 残留清理均支持检测到运行中时一键「先关闭 → 备份清理 → 自动重拉」；当 Antigravity 仅清理孤儿文件/目录（不写 SQLite）时支持直接在线清理，且删除孤儿 `brain` 前自动备份
+
+            #### 问题修复
+            - **实际最终对话时间优先**：全 6 端去重与时间戳对比统一以**最后一条实际对话消息时间**为准，不再被文件写入时间或数据库 `updated_at` 误导
+            - **过滤子代理与内部碎片**：Antigravity 列表自动剔除子代理与无名空壳；Codex 列表自动过滤 T3 托管在 `~/.t3/scratch/` 下的内部 rollout 碎片及 `<environment_context>` / `# AGENTS.md` 等系统前缀，防止回灌污染 T3
+            - **T3 手机端加载与同步修复**：补齐 `orchestration_v2_projection_nodes` 必填 Schema 字段、统一 `.000Z` UTC 时间格式、修正 `creationSource="server"`，解决手机端显示不全或 `Failed to load orchestration V2 thread` 问题
+            - **服务控制与路径自愈**：支持 Linux `t3code.service` / `opencode-background.service` 启停识别；启动自动检测若旧配置 `agy_dir` 指向空目录而存在有效 Antigravity App 目录，自动切换至有效目录；修复 `import_sessions_to_opencode` 未定义变量与 `agy -p` 参数顺序/模型别名报错
+            - **测试覆盖**：单元测试扩充至 **36 项** 全部通过
           files: |
             artifacts/AiSync-windows-x86_64.exe
             artifacts/AiSync-linux-x86_64.deb
